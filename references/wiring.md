@@ -45,6 +45,18 @@ the repo clone at `~/.claude/skills/foreman`. `~/.claude` stands for
   `<repo>/hook/fv-hook.sh` hook. Without that hook it reads the root the
   foreman-vision plugin writes to `~/.claude/foreman-vision/plugin-root`,
   used only if `<root>/hook/fv-hook.sh` exists.
+- Codex (`references/codex.md`) - `bin/foreman-codex.sh` is the only entry
+  point; it runs `bin/codex-models.mjs` (reads `model/list`, writes the
+  mapping) and `bin/codex-usage.mjs` (reads `account/rateLimits/read`). Under
+  `~/.claude/foreman/`: `codex.conf` (optional settings), `codex-models.yaml`
+  (tier mapping, `pinned` tiers kept), `codex-cache.json` (write-probe result
+  per Codex/plugin version), `state/codex-<sid>.json` (session state;
+  `foreman-state.sh off` runs `foreman-codex.sh clear`) and `probe/` (scratch
+  git repo for the write probe, recreated per probe). It reads the plugin from
+  `~/.claude/plugins/installed_plugins.json` (`codex@openai-codex`, runtime
+  `<installPath>/scripts/codex-companion.mjs`) and rollouts under
+  `${CODEX_HOME:-~/.codex}/sessions`; it never writes `~/.codex/config.toml`
+  or a project's `.codex/`. Nothing is written into projects.
 - `references/agent-contract.md` - the standing contract every agent gets.
 - `eval/check.sh` tests all of it, the matchers in `hooks/hooks.json`
   included; `eval/SCENARIOS.md` lists behavior scenarios.

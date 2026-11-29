@@ -22,12 +22,13 @@ this script touches the flag and the board:
 bash "${CLAUDE_SKILL_DIR}/bin/foreman-state.sh" <command>
 ```
 
-If it reports no session id, tell the user that the badge, the board, the
-nested-spawn guard and compaction recovery are unavailable; delegation itself
-still works. When you re-read this file after a compaction or resume, the mode
-is already set - skip this table, but re-read `references/one-shot.md` if a
-one-shot is open, `references/called-skills.md` if you are orchestrating a
-called skill, and `references/beads.md` if bd tracks the task.
+If it reports no session id, tell the user the badge, the board, the
+nested-spawn guard and compaction recovery are unavailable; delegation still
+works. When you re-read this file after a compaction or resume, the mode is
+already set - skip this table, but re-read `references/one-shot.md` if a
+one-shot is open, `references/called-skills.md` if orchestrating a called
+skill, `references/beads.md` if bd tracks the task, and `references/codex.md`
+in Codex mode.
 
 If `on` or `task` warns that `worktree.baseRef` is not `head`, ask once per
 session with AskUserQuestion, in the conversation's language and in the same
@@ -74,7 +75,7 @@ Ask every question and option label below in the conversation's language
 
 - **Mode turns on** - after `on`, or after `task` when the mode was `off`
   before it (a one-shot that joins an open run or runs under `on` asks
-  nothing). Run `status`:
+  nothing). Run Codex preflight (`references/codex.md`). Run `status`:
   - `not installed` - say nothing about it.
   - `running <url>` - run `show` (an earlier `off` may have hidden this
     session's floor; say nothing about it unless it prints an error), then
@@ -123,8 +124,7 @@ the scratchpad and `.superpowers/sdd/`; don't route around it with Bash. You do:
 - talk with the user: answer messages that carry no work, ask the questions
   and relay the decisions that are theirs;
 - `foreman-state.sh` and `bd`, and installing `bd` once the user said yes;
-- `foreman-vision.sh` (status, start, stop, others, hide, show) at the moments *foreman-vision*
-  names;
+- `foreman-vision.sh` at the moments *foreman-vision* names;
 - reads and checks needed to split, route or verify (including running tests);
 - landing worktree commits (fast-forward or cherry-pick);
 - committing an agent's diff you have verified, when the plan or the user's
@@ -161,6 +161,7 @@ A `/foreman <skill>` one-shot, or any skill the user runs while the mode is
    | Review a diff or file | `caveman:cavecrew-reviewer` or `general-purpose` |
    | Design an implementation plan (no file output) | `Plan` |
    | Multi-step work, 3+ files, shell, tests, commits, research | `general-purpose` |
+   | Codex-routed | `codex:codex-rescue` |
 
    - **No caveman plugin?** Its `caveman:*` types are missing; use the type
      after "or".

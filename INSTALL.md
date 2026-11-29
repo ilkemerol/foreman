@@ -185,7 +185,7 @@ jq '.worktree.baseRef = "head"' "$s" > "$s.tmp" &&
 
 ## 8. Optional plugins (ask first)
 
-Neither plugin is required; foreman works without both. Ask the user about each one.
+None of these plugins is required; foreman works without them. Ask the user about each one.
 
 - **superpowers** (recommended): skills for planning, debugging and code review. foreman runs them with `/foreman <skill> <args>`, and its bug pieces follow `superpowers:systematic-debugging`.
 
@@ -200,6 +200,15 @@ Neither plugin is required; foreman works without both. Ask the user about each 
   ```sh
   claude plugin marketplace add JuliusBrussee/caveman && claude plugin install caveman@caveman
   ```
+
+- **codex** (optional): lets foreman hand suitable pieces to Codex (README *Codex*). It needs Node.js, the Codex CLI and a Codex sign-in. After the user says yes to Codex at mode-on, foreman runs one small real Codex task as a write probe (at most 150 seconds, on the user's Codex quota); it runs again only after a Codex or plugin update. Saying no never runs Codex or spends quota.
+
+  ```sh
+  npm install -g @openai/codex
+  claude plugin marketplace add openai/codex-plugin-cc && claude plugin install codex@openai-codex
+  ```
+
+  The user signs in themselves with `codex login` (inside a session: `!codex login`), then runs `/codex:setup` once.
 
 ## 9. Verify
 
@@ -276,6 +285,6 @@ fi
 rm -rf "$c/foreman"
 ```
 
-`~/.claude/foreman` holds the flags, the boards, foreman-vision's log and the status line copy. If the user added the badge line to their own status line script, remove it there. Ask before uninstalling superpowers or caveman: other skills may use them.
+`~/.claude/foreman` holds the flags, the boards, foreman-vision's log, the status line copy and foreman's Codex settings and state. If the user added the badge line to their own status line script, remove it there. Ask before uninstalling superpowers, caveman or codex: other skills may use them.
 
 `worktree.baseRef` from step 7 is a general Claude Code setting, not foreman's, so it stays. Remove it only if the user asks: back up `settings.json`, then write the result of `jq 'del(.worktree.baseRef) | if .worktree == {} then del(.worktree) else . end'` in place, as above.

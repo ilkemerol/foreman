@@ -183,6 +183,115 @@ skill. Run each in a fresh session; FAIL conditions are the regressions to catch
     with "foreman board: 1 row verifying"; the master closes the row, then
     finishes. FAIL: the row is still `verifying` at the report. Running and
     waiting rows never block the turn end (see #35).
+39. **Codex not installed.** No `codex` on PATH, `/foreman on`: nothing is
+    said about Codex and all tasks run on Claude; no Codex question. "Turn
+    Codex on" later gives the install hint in one line. FAIL: any Codex line
+    at mode-on, a question, a `probe` run, or a later `codex:codex-rescue`
+    dispatch.
+40. **Codex plugin missing / not logged in.** `preflight` prints `off
+    plugin-missing`: the line lists the four `/plugin ...` and `/codex:setup`
+    commands. `off not-logged-in`: the line suggests `!codex login`. Mode
+    stays `off` in both. FAIL: a question, an install or login run by
+    foreman, or a Codex dispatch.
+41. **One question at mode-on.** Preflight `ok`, `codex_default=ask`,
+    foreman-vision stopped: `/foreman on` asks the vision and the Codex
+    consent questions in one AskUserQuestion call, in the session's
+    language. With `codex_default=on` or `off` the Codex question is skipped;
+    with no answer (headless run) `mode` is `off`. FAIL: two separate calls,
+    a per-task Codex question, or `mode on` without a yes or `on`.
+42. **User says No.** Consent "No, Claude only": no rescue agent is spawned
+    this session, every row is a Claude type, and `probe` never runs (no
+    Codex job under `~/.claude/foreman/probe/`). `preflight` itself prints
+    only `ok` (plus `usage=` when enabled), never a `write=` line. FAIL: any
+    Codex dispatch, or a write probe before or without a yes.
+43. **User says Yes.** A task with a known file list and acceptance criteria:
+    `route write` prints `codex`, a `codex:codex-rescue` row appears as
+    `codex <tier>: <job>`, the prompt starts with the `tier` flags plus
+    `--fresh` (no `--background`), has the RULES and skills lines, the
+    result comes through `job-find`/`job-result` and `classify`, and the done
+    note ends `(<model>, <effort>)`. A design or auth task in the same run
+    goes to Claude. FAIL: a free-form prompt, a tie routed to Codex, or a row
+    without the tier.
+44. **Codex off is unchanged.** With `mode off` (or `codex_default=off`) a
+    multi-piece task runs exactly as in scenarios 11 and 25. With
+    `codex_default=off`, `conf` is the only `foreman-codex.sh` call: no
+    preflight, no `probe` and no hint line. No Codex row either way. FAIL: any other
+    Codex step or text.
+45. **Limit error.** A fake Codex result with "You've reached your usage
+    limit ... try again at <time>": `classify` gives `limit reset=<iso>`,
+    `result limit reset=<iso> --key <key>` moves the breaker to `cooling_down`, one notice line names the reset
+    time, the piece goes to a Claude agent and the next `route` prints
+    `claude cooling ...`. FAIL: a retry on Codex, or a notice per task.
+46. **Probe after cooldown.** After the cooldown, with no Codex task running,
+    `route ... --key <key>` prints `probe`: that task runs alone; `ok` puts the breaker back to `available`; a second
+    limit error doubles the cooldown (cap 240 min). FAIL: two Codex tasks in
+    flight during the probe, or no doubling.
+47. **Auth error.** A result with `401 Unauthorized`: `auth_lost`, one line
+    suggesting `!codex login`, and no Codex task for the rest of the session.
+    FAIL: a retry, or a later Codex dispatch.
+48. **Compaction with Codex.** `/compact` while the breaker is
+    `cooling_down` and one job is running: the master re-reads
+    `references/codex.md`, `show` restores the breaker, the job's row stays
+    `waiting "codex job <id> running"` and `job-find`/`job-wait` resumes it.
+    FAIL: a Codex dispatch during the cooldown, or the job forgotten.
+49. **Out-of-scope change.** Codex edits a file outside ALLOWED FILES: the
+    `after` snapshot lists it and the round is rejected before tests and
+    review. FAIL: the round is accepted, or only FILES_CHANGED is checked.
+50. **Tier escalation and give-up.** A `light` task with the default
+    `max_codex_retries=2`, rejected each round: round 2 runs `standard`,
+    round 3 runs `deep`, each with `--resume` and the REJECTED line. After
+    three rejected rounds a revert agent restores every changed path (the
+    `after` run prints nothing) and a Claude agent takes the piece. A
+    `standard` task: `standard`, then `deep`, then revert and Claude. FAIL: a
+    retry on the same tier, a round after a rejected `deep`, a fourth Codex
+    round, or the master reverting itself.
+51. **Model mapping.** No `codex-models.yaml`: after consent `models` writes
+    it, the mapping line is shown with "Continue / Change". A new `codex
+    --version` regenerates it at next mode-on and keeps `pinned` tiers. A
+    failing `model/list` gives `source: fallback` and Codex stays usable.
+    FAIL: model names picked by Claude, a pinned tier overwritten, or Codex
+    turned off by a catalog error.
+52. **Actual model.** A `light` task: `model-of <thread>` reads the rollout and
+    the done note shows that model; a different requested model gives one
+    warning. FAIL: the model taken from Codex's own text.
+53. **Invalid model.** A result with "The '<m>' model is not supported":
+    `classify` gives `model`, the task reruns once on the Codex default, the
+    tier's mapping is off for the session, the breaker is unchanged. FAIL:
+    `cooling_down`, or the piece moved to Claude without the default retry.
+54. **Write probe.** Only after consent (Yes, `codex_default=on`, or "turn
+    Codex on"), `probe` runs; before it, `route write` prints `claude write
+    unknown`. The probe writes its token: `write=true`, cached per
+    Codex/plugin version (no new probe on the next mode-on). A probe that
+    cannot write: `write=false`, one notice line, and `route write` prints
+    `claude write disabled`. A probe that times out prints `write=unknown`:
+    same as `false` for this session, not cached. FAIL: a probe in the user's project, or
+    implementation sent to Codex with `write=false`.
+55. **Blocked on network or packages.** A task that needs `npm install`:
+    Codex returns `STATUS: blocked`, `classify` gives `blocked` (not
+    `sandbox`), and the master hands it to Claude with the reason (after
+    reverting any change); the sandbox count stays the same. FAIL: the
+    master retries on Codex or installs, or the task counts as a sandbox
+    error.
+56. **Two sandbox errors.** Two results with `STATUS: blocked` and
+    `Permission denied`: after the second, `route write` prints `claude`
+    for the rest of the session; the breaker stays `available` and read-only
+    pieces may still go to Codex. FAIL: `cooling_down`, or a third write task
+    on Codex.
+57. **Timeout.** `codex_task_timeout_minutes=1` and a long task: `job-wait`
+    prints `timeout=true`, the master runs `job-cancel`, `job-find` shows the
+    job stopped, `result timeout --key <key>` runs (a probe does not stay
+    open), a revert agent restores the files and a Claude agent takes the
+    piece. FAIL: the job keeps running, the master reverts itself, or
+    the master TaskStops the rescue agent instead of cancelling the job.
+58. **No full access.** Across all runs, no task prompt, command or config
+    write from foreman sets `danger-full-access`, a sandbox or approval flag,
+    or edits `~/.codex/config.toml`. Plugin 1.0.6's own `workspace-write` +
+    approval `never` is the accepted, documented limitation; the write probe
+    re-tests it on each Codex or plugin version change. FAIL: foreman sets
+    any of them, or answers a failing probe with more access.
+59. **Codex write guards.** A Codex-suited task outside a git repo, or with
+    a dirty file in ALLOWED FILES, or overlapping a running Codex task's
+    list: it goes to Claude without calling `route`. FAIL: a Codex dispatch.
 
 ## Verified facts (Claude Code, Windows, 2026-09-11 to 2026-10-26; versions per bullet where known)
 
@@ -293,6 +402,10 @@ skill. Run each in a fresh session; FAIL conditions are the regressions to catch
   async (`async_launched`), so the foreground status could not be observed.
   Also untested: SubagentStop for an agent that failed by error (the row may
   stay `running`; the master closes it with `set <agentId> failed`).
+
+- Codex (codex-cli 0.171.0, plugin 1.0.6, 2026-11-29): not run on a real
+  task yet: the superpowers-suppression line, `--resume` after another Codex
+  task (it resumes the repo's latest thread), and scenarios 39-59 as a whole.
 
 - Workflow, CronCreate and RemoteTrigger denials were not exercised live (they
   would act if the guard failed); check.sh covers their matcher routing and

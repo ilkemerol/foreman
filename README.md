@@ -31,6 +31,7 @@ You turn it on with `/foreman on` for the whole session, or run a single task or
 - **Survives compaction** - the mode lives in a per-session flag; after a compaction or resume a hook tells the session to re-read the skill and reconcile the board.
 - **Live view** - optional [foreman-vision](https://github.com/ilkemerol/foreman-vision-pub) shows each foreman session as a floor of a pixel-art office.
 - **Optional tracking** - work that spans sessions can be tracked with [beads](https://github.com/gastownhall/beads) (`bd`).
+- **Optional Codex delegation** - with [openai/codex-plugin-cc](https://github.com/openai/codex-plugin-cc) installed, foreman checks Codex at mode-on, asks once whether to delegate, routes suitable pieces to Codex, verifies them like any other agent's work and falls back to Claude on any failure. See [Codex](#codex).
 
 ## Quick Start
 
@@ -43,6 +44,7 @@ You turn it on with `/foreman on` for the whole session, or run a single task or
 - Optional: the [caveman](https://github.com/JuliusBrussee/caveman) plugin (needs Node.js). foreman prefers its `caveman:cavecrew-*` agent types for small pieces and falls back to `Explore` and `general-purpose` without it.
 - For the optional live view: Node.js and `curl`, plus foreman-vision itself (see its README).
 - For the optional tracking: `bd`. foreman offers to install it when it is needed and you say yes.
+- For the optional Codex delegation: the [Codex CLI](https://github.com/openai/codex), signed in, the [codex-plugin-cc](https://github.com/openai/codex-plugin-cc) plugin, and Node.js. Without them foreman says nothing about Codex.
 
 ### Install
 
@@ -177,6 +179,7 @@ printf '%s ' "$(printf '%s' "$input" | bash ~/.claude/foreman/foreman-statusline
   | Review a diff or file | `caveman:cavecrew-reviewer` or `general-purpose` |
   | Design an implementation plan | `Plan` |
   | Multi-step work, 3+ files, shell, tests, commits, research | `general-purpose` |
+  | A piece routed to Codex (Codex mode on) | `codex:codex-rescue` |
 
 - **Same file, two agents** - they run one after another, or each in its own git worktree, landed by fast-forward or cherry-pick. A worktree starts from your local HEAD only with `worktree.baseRef` set to `head` (see [Install](#install)).
 - **Confirmations** - a push, a delete, an external send, or a commit no plan scheduled is confirmed with you first, one action at a time.
@@ -203,7 +206,7 @@ Every spawned agent gets a row; every status change moves it. Hooks add the row 
 | [master-edit-guard.sh](hooks/master-edit-guard.sh) | PreToolUse | While the mode is on, denies the main session's `Edit`, `Write` and `NotebookEdit` outside the Claude config folder, the session scratchpad and a repo's `.superpowers/sdd/` (the SDD controller's ledger). Subagents are never blocked. |
 | [board-sync.sh](hooks/board-sync.sh) | PostToolUse, SubagentStart, SubagentStop, Stop | Keeps the board rows in step with the foreman's agents. At the end of the main session's turn, sends it back once to close rows still in `verifying`. |
 | [subagent-contract.sh](hooks/subagent-contract.sh) | SubagentStart | Gives every agent the standing contract in [references/agent-contract.md](references/agent-contract.md): its boundaries and return statuses. |
-| [session-start.sh](hooks/session-start.sh) | SessionStart | Removes flags and boards idle for 14 days; copies the status line script to `~/.claude/foreman/` when it is missing or changed; after a compaction or resume, re-injects the mode so the session re-reads the skill and reconciles the board. |
+| [session-start.sh](hooks/session-start.sh) | SessionStart | Removes flags, boards and Codex session state idle for 14 days; copies the status line script to `~/.claude/foreman/` when it is missing or changed; after a compaction or resume, re-injects the mode so the session re-reads the skill and reconciles the board. |
 
 They are listed in [hooks/hooks.json](hooks/hooks.json), which Claude Code loads for both install methods. All hooks fail open: on unreadable input they do nothing.
 
@@ -222,6 +225,18 @@ foreman finds foreman-vision either way it is installed: a clone wired through h
 
 For work that spans sessions, or when you ask for it, foreman can track the pieces with [beads](https://github.com/gastownhall/beads) (`bd`): an epic for the task, one issue per piece, dependencies, claims and closes. It needs a plan folder, never writes to a repo's own `.beads/`, and asks before installing `bd`. Details: [references/beads.md](references/beads.md).
 
+## Codex
+
+When the Codex CLI and the [codex-plugin-cc](https://github.com/openai/codex-plugin-cc) plugin are installed and signed in, foreman can hand suitable pieces to Codex through the plugin's `codex:codex-rescue` agent: implementation with a known file list and acceptance criteria, tests, and mechanical refactors. Design, ambiguous work, wide changes, reviews and security stay on Claude.
+
+- **Preflight and one question** - at mode-on foreman checks the CLI, the plugin and the sign-in, then asks once per session whether to delegate. If Codex is not installed it says nothing. It never installs Codex or signs you in.
+- **Write probe** - after you say yes to Codex, foreman runs one small real Codex task in a scratch repo under `~/.claude/foreman/probe/` to see whether Codex can write files (at most 150 seconds; it uses your Codex quota). The result is cached per Codex and plugin version, so it runs again only after an update. Saying no never runs Codex or spends quota.
+- **Verified, then accepted** - Codex's `done` is checked like any agent's: changed paths against the allowed files, the tests run by foreman, and a review. A rejected round is retried one tier higher; when the rounds run out, the changes are reverted and a Claude agent takes the piece.
+- **Fallback to Claude** - usage limits, a lost sign-in, sandbox errors and timeouts move work to Claude, with one notice per state change.
+- **Hands off your Codex setup** - foreman never passes sandbox or approval flags and never writes `~/.codex/config.toml` or a project's `.codex/`.
+
+Optional settings and the full rules: [references/codex.md](references/codex.md). So far the integration was tested live on Windows only.
+
 ## Tests
 
 From the installed plugin's folder (`installPath` in `claude plugin list --json`), or from any clone of this repo:
@@ -230,7 +245,7 @@ From the installed plugin's folder (`installPath` in `claude plugin list --json`
 bash eval/check.sh
 ```
 
-[eval/check.sh](eval/check.sh) runs deterministic checks for the flag, the board, the status line badge and the hooks against a throwaway config folder; it touches nothing real. The routing checks read the matchers in the shipped [hooks/hooks.json](hooks/hooks.json). The badge checks run [bin/foreman-statusline.sh](bin/foreman-statusline.sh), or the script in `STATUSLINE`.
+[eval/check.sh](eval/check.sh) runs deterministic checks for the flag, the board, the status line badge and the hooks against a throwaway config folder; it touches nothing real. The routing checks read the matchers in the shipped [hooks/hooks.json](hooks/hooks.json). The badge checks run [bin/foreman-statusline.sh](bin/foreman-statusline.sh), or the script in `STATUSLINE`. The Codex checks use a stand-in Codex CLI, plugin and model catalog from [eval/fixtures/codex/](eval/fixtures/codex/) and never read the real `~/.codex`. A full run takes about 3.5 minutes.
 
 [eval/SCENARIOS.md](eval/SCENARIOS.md) lists the behavior scenarios a script cannot test - how the model acts under the skill - to run by hand in a fresh session.
 
@@ -242,10 +257,11 @@ bash eval/check.sh
 - [references/called-skills.md](references/called-skills.md) - orchestrating another skill: whose work, whose gates.
 - [references/agent-contract.md](references/agent-contract.md) - the standing contract every agent gets.
 - [references/beads.md](references/beads.md) - optional beads tracking.
+- [references/codex.md](references/codex.md) - optional Codex delegation.
 - [references/wiring.md](references/wiring.md) - hooks, status line and state files.
-- [bin/](bin/) - `foreman-state.sh` (flag and board), `foreman-statusline.sh` (badge) and `foreman-vision.sh` (live view).
+- [bin/](bin/) - `foreman-state.sh` (flag and board), `foreman-statusline.sh` (badge), `foreman-vision.sh` (live view), and `foreman-codex.sh` with its helpers `codex-models.mjs` and `codex-usage.mjs` (Codex).
 - [hooks/](hooks/) - `hooks.json` (Claude Code loads it for both install methods) and the five hooks above.
-- [eval/](eval/) - `check.sh` and `SCENARIOS.md`.
+- [eval/](eval/) - `check.sh`, `SCENARIOS.md` and the Codex test fixtures in `fixtures/codex/`.
 - [assets/](assets/) - the README pictures, `foreman.svg` and `badges.svg`, and the stdlib Python scripts that draw them (`banner.py`, `badges.py`).
 
 ## Contributing

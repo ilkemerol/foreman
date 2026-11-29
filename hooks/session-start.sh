@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SessionStart hook (wired in hooks/hooks.json, no matcher).
-# - Every start: delete foreman flags and agent boards older than 14 days,
+# - Every start: delete foreman flags, agent boards and Codex session state older than 14 days,
 #   after refreshing this session's own so a resumed old session keeps them.
 # - compact / resume: if this session's flag is set, re-inject the mode,
 #   because the flag survives while the skill text may have left the context.
@@ -15,8 +15,8 @@ p=$(cat)
 sid=$(printf '%s' "$p" | jq -r '.session_id // empty' 2>/dev/null | tr -cd 'a-zA-Z0-9-')
 src=$(printf '%s' "$p" | jq -r '.source // empty' 2>/dev/null)
 
-[ -n "$sid" ] && touch -c "$dir/active-$sid" "$dir/board-$sid" 2>/dev/null
-find "$dir" -maxdepth 1 -type f \( -name "active-*" -o -name "board-*" \) -mtime +14 -delete 2>/dev/null
+[ -n "$sid" ] && touch -c "$dir/active-$sid" "$dir/board-$sid" "$dir/codex-$sid.json" 2>/dev/null
+find "$dir" -maxdepth 1 -type f \( -name "active-*" -o -name "board-*" -o -name "codex-*" \) -mtime +14 -delete 2>/dev/null
 
 root="$(cd "$(dirname "$0")/.." && pwd -P)" # -P: one spelling, not an inherited C:/ PWD
 sl="${dir%/state}/foreman-statusline.sh"

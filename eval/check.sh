@@ -417,6 +417,306 @@ check "vision status on a port held by another server" \
   "$(vis status | sed 's/pid [0-9][0-9]*/pid N/'; echo "exit ${PIPESTATUS[0]}")"
 kill "$other" 2>/dev/null
 
+# Codex integration (bin/foreman-codex.sh): a stand-in codex CLI, plugin and companion,
+# a fixture catalog and quota, CODEX_HOME in the temp dir: the real ~/.codex is never read.
+cx="$CLAUDE_CONFIG_DIR/cx"; fx="$here/eval/fixtures/codex"; cst="$s/codex-$sid.json"
+mkdir -p "$cx/bin" "$cx/plugin/agents" "$cx/plugin/scripts" "$cx/home" "$CLAUDE_CONFIG_DIR/plugins"
+cp "$fx/companion.mjs" "$cx/plugin/scripts/codex-companion.mjs"; : > "$cx/plugin/agents/codex-rescue.md"
+echo "codex-cli 1.0.0" > "$cx/bin/version"
+cat > "$cx/bin/codex" <<'EOF'
+#!/usr/bin/env bash
+d=$(dirname "$0")
+case "$1" in
+  --version) cat "$d/version" ;;
+  login) [ -e "$d/loggedout" ] && { echo "Not logged in"; exit 1; }; echo "Logged in using ChatGPT" ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$cx/bin/codex"
+printf 'model = "gpt-6.1-terra"\nmodel_reasoning_effort = "medium"\n[profiles.x]\nmodel = "other"\n' > "$cx/home/config.toml"
+printf '{"rateLimits":{"primary":{"usedPercent":42,"windowDurationMins":300,"resetsAt":4102444800},"secondary":{"usedPercent":9.4,"windowDurationMins":10080,"resetsAt":4102444800}},"rateLimitReachedType":null}' > "$cx/rl.json"
+nocodex=$PATH # PATH without the real codex
+for _ in 1 2 3; do d=$(PATH=$nocodex command -v codex) || break
+  nocodex=$(printf '%s' "$nocodex" | tr ':' '\n' | grep -vxF "$(dirname "$d")" | paste -sd: -); done
+cxs() {
+  CLAUDE_CODE_SESSION_ID=$sid CODEX_HOME="$cx/home" FOREMAN_CODEX_CATALOG="${cat:-$fx/catalog.json}" \
+    FOREMAN_CODEX_RATELIMITS="${rl:-$cx/rl.json}" PATH="${cxpath:-$cx/bin:$nocodex}" bash "$here/bin/foreman-codex.sh" "$@" 2>/dev/null
+}
+stedit() { jq "$@" "$cst" | tr -d '\r' > "$cst.t" && mv "$cst.t" "$cst"; }
+stget() { jq -r "$1" "$cst" | tr -d '\r'; }
+ep() { jq -nr --arg t "$1" '$t | fromdateiso8601' | tr -d '\r'; } # ISO -> epoch without GNU date
+cache="$CLAUDE_CONFIG_DIR/foreman/codex-cache.json"; yaml="$CLAUDE_CONFIG_DIR/foreman/codex-models.yaml"
+cfile="$CLAUDE_CONFIG_DIR/foreman/codex.conf"
+
+# Classification: with a STATUS line only a write failure is a signal; without one, first match wins
+cls() { printf '%b' "$1" | cxs classify; }
+check "classify live model sample" model "$(cls "The 'gpt-5.3-codex-spark' model is not supported when using Codex with a ChatGPT account.")"
+check "classify live sandbox sample" sandbox "$(cls 'STATUS: blocked\nSUMMARY: x\n/usr/bin/bash: line 1: .foreman/readonly-probe.txt: Permission denied')"
+check "classify empty is transient" transient "$(cls '  \n')"
+check "classify 401" auth "$(cls 'unexpected status 401 Unauthorized')"
+check "classify token_invalidated" auth "$(cls 'error: token_invalidated')"
+check "classify refresh failure" auth "$(cls 'Your access token could not be refreshed. Please sign in again.')"
+check "classify auth beats limit" auth "$(cls 'not logged in; usage limit')"
+check "classify 429" limit "$(cls 'stream error: 429 Too Many Requests')"
+check "classify usage_limit" limit "$(cls '{"codex_error_info":"usage_limit_exceeded"}')"
+if date -d @0 >/dev/null 2>&1; then # GNU date parses the reset time; elsewhere it is dropped and the cooldown applies
+  rexp=$(date -u -d "@$(date -d 'Nov 30 2099 3:05 PM' +%s)" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)
+  check "classify limit with reset" "limit reset=$rexp" "$(cls "You've hit your usage limit. Upgrade to Pro or try again at Nov 30th, 2099 3:05 PM.")"
+else check "classify limit with reset (no GNU date: reset dropped)" limit "$(cls "You've hit your usage limit. Upgrade to Pro or try again at Nov 30th, 2099 3:05 PM.")"; fi
+check "classify model_not_found" model "$(cls 'codex_error_info: model_not_found')"
+check "classify 503" transient "$(cls 'stream disconnected: 503 Service Unavailable')"
+check "classify network error is transient" transient "$(cls 'network error: ECONNRESET')"
+check "classify timed out" transient "$(cls 'request timed out')"
+check "classify blocked on network stays blocked" blocked "$(cls 'STATUS: blocked\nSUMMARY: needs network access to install packages')"
+check "classify failed ignores 401 in the work" failed "$(cls 'STATUS: failed\nSUMMARY: expected 401, got 200')"
+check "classify failed ignores limit text" failed "$(cls 'STATUS: failed\nSUMMARY: rate limit test timed out, approval needed')"
+check "classify blocked read-only" sandbox "$(cls 'STATUS: blocked\nSUMMARY: Read-only file system')"
+check "classify approval without status" sandbox "$(cls 'command needed approval')"
+check "classify trailer only is transient" transient "$(cls "\nCodex session ID: $(printf '%s' 01a22624-8cc1-7501-a148-000000000001)\nResume in Codex: codex resume x\nthread=none")"
+check "classify ignores the trailer" ok "$(cls 'STATUS: done\n\nCodex session ID: 01a22624-8cc1-7501-a148-000000000429\nthread=01a22624-8cc1-7501-a148-000000000429')"
+check "classify done ignores signals" ok "$(cls 'STATUS: done\nSUMMARY: added rate limit middleware, timeout 500 ms, 401 handler, sandbox flag')"
+check "classify markdown status" ok "$(cls '**STATUS:** done\nSUMMARY: ok')"
+check "classify blocked" blocked "$(cls 'STATUS: blocked\nSUMMARY: ALLOWED FILES does not list src/b.js')"
+check "classify failed" failed "$(cls 'STATUS: failed\nSUMMARY: tests still fail')"
+check "classify no status is invalid" invalid "$(cls 'I renamed the helper.')"
+printf 'STATUS: done\n' > "$cx/res.txt"
+check "classify reads a file" ok "$(cxs classify "$cx/res.txt")"
+
+# Preflight: stops at the first failure, says why and how to fix it
+check "preflight not installed" "off not-installed" "$(cxpath=$nocodex cxs preflight | head -n1)"
+check "preflight off sets mode off" off "$(cxs mode)"
+check "preflight plugin missing" "off plugin-missing|yes" \
+  "$(o=$(cxs preflight); echo "$(head -n1 <<<"$o")|$(grep -qF '/plugin install codex@openai-codex' <<<"$o" && echo yes)")"
+jq -n --arg p "$cx/plugin" '{version: 2, plugins: {"codex@openai-codex": [{scope: "user", installPath: $p, version: "1.0.6"}]}}' \
+  > "$CLAUDE_CONFIG_DIR/plugins/installed_plugins.json"
+touch "$cx/bin/loggedout"
+check "preflight not logged in" $'off not-logged-in\n!codex login' "$(cxs preflight)"
+check "preflight records reason" "not-logged-in false" "$(stget '"\(.preflight.reason) \(.preflight.auth)"')"
+rm -f "$cx/bin/loggedout"
+check "preflight ok runs no probe" ok "$(cxs preflight)"
+check "preflight never runs the companion" "no|null" "$([ -e "$cx/plugin/scripts/calls.log" ] && echo yes || echo no)|$(stget .codex_write)"
+cxs mode on >/dev/null
+check "route write before the probe" "claude write unknown" "$(cxs route write)"
+cxs mode off >/dev/null
+check "probe after consent" "write=true" "$(cxs probe)"
+check "probe wrote into the probe repo" yes "$([ -s "$CLAUDE_CONFIG_DIR/foreman/probe/.foreman/codex-write-probe.txt" ] && [ -d "$CLAUDE_CONFIG_DIR/foreman/probe/.git" ] && echo yes)"
+check "probe cached per version" "true codex-cli 1.0.0 1.0.6" "$(jq -r '"\(.codex_write) \(.codex_version) \(.plugin_version)"' "$cache" | tr -d '\r')"
+check "probe sets the session write flag" true "$(stget .codex_write)"
+echo nowrite > "$cx/plugin/scripts/mode"
+check "probe reuses the cache" "write=true" "$(cxs probe)"
+echo "codex-cli 1.0.1" > "$cx/bin/version"
+check "new codex version re-probes" "write=false" "$(cxs probe)"
+check "session codex_write follows the probe" false "$(stget .codex_write)"
+rm -f "$cx/plugin/scripts/mode"
+check "probe cached without --force" "write=false" "$(cxs probe)"
+check "probe --force" "write=true" "$(cxs probe --force)"
+echo crash > "$cx/plugin/scripts/mode"
+check "probe crash is unknown" "write=unknown" "$(cxs probe --force)"
+check "unknown is not cached, false this session" "true|false" "$(jq -r .codex_write "$cache" | tr -d '\r')|$(stget .codex_write)"
+check "missing companion is unknown" "write=unknown" "$(FOREMAN_CODEX_COMPANION="$cx/none.mjs" cxs probe --force)"
+echo "codex-cli 1.0.9" > "$cx/bin/version"
+check "stale cache + unfinished run" "write=unknown|codex-cli 1.0.1" "$(cxs probe)|$(jq -r .codex_version "$cache" | tr -d '\r')"
+echo hang > "$cx/plugin/scripts/mode"; rm -f "$cx/plugin/scripts/child.pid"; t0=$SECONDS
+check "probe timeout is unknown" "write=unknown" "$(FOREMAN_CODEX_PROBE_TIMEOUT=2 cxs probe --force)"
+check "probe timeout stops at the deadline" yes "$([ $((SECONDS - t0)) -lt 15 ] && echo yes || echo "$((SECONDS - t0))s")"
+cpid=$(cat "$cx/plugin/scripts/child.pid" 2>/dev/null)
+if command -v tasklist >/dev/null 2>&1; then calive=$(tasklist //FI "PID eq ${cpid:-0}" //NH 2>/dev/null | grep -qi node && echo yes || echo no)
+else calive=$(kill -0 "${cpid:-0}" 2>/dev/null && echo yes || echo no); fi
+check "probe timeout kills the process tree" "no|yes" "$calive|$([ -n "$cpid" ] && echo yes)"
+rm -f "$cx/plugin/scripts/mode"; echo "codex-cli 1.0.1" > "$cx/bin/version"
+check "cached probe restores the session flag" "write=true|true" "$(cxs probe)|$(stget .codex_write)"
+printf 'proactive_usage_check = true\n' > "$cfile"; n0=$(wc -l < "$cx/plugin/scripts/calls.log")
+check "preflight proactive usage" $'ok\nusage=58%' "$(cxs preflight)"
+check "preflight with usage runs no companion" "$n0" "$(wc -l < "$cx/plugin/scripts/calls.log")"
+rm -f "$cfile"
+check "usage line" "remaining=58% secondary=91% resets=2100-01-01T00:00:00Z" "$(cxs usage)"
+check "usage stored" 58 "$(stget .usage.remaining_percent)"
+printf '{"error":"timeout"}' > "$cx/rl-bad.json"
+check "usage failure is unknown" unknown "$(rl=$cx/rl-bad.json cxs usage)"
+check "conf defaults" "cooldown_minutes=30|max_parallel_codex=2|codex_task_timeout_minutes=20" \
+  "$(cxs conf | grep -E '^(cooldown_minutes|max_parallel_codex|codex_task_timeout_minutes)=' | paste -sd'|' -)"
+
+# Routing and the breaker
+check "route mode off" "claude mode off" "$(cxs route write)"
+check "mode on" on "$(cxs mode on)"
+check "route write" codex "$(cxs route write)"
+check "route read" codex "$(cxs route read)"
+check "task record" '{"executor":"codex","tier":"light","attempts":1,"status":"running"}' \
+  "$(cxs task T-1 executor=codex tier=light attempts=1 status=running)"
+cxs task T-2 executor=codex status=running >/dev/null
+check "route max parallel" "claude max parallel reached" "$(cxs route read)"
+check "task update merges" '{"executor":"codex","status":"accepted"}' "$(cxs task T-2 status=accepted)"
+cxs task T-1 status=accepted >/dev/null
+cxs task T-1 bogus=1; check "task bad field rejected" 2 "$?"
+check "result ok while available is silent" "breaker=available" "$(cxs result ok)"
+o=$(cxs result limit)
+check "limit -> cooling_down" yes "$([[ $(head -n1 <<<"$o") =~ ^breaker=cooling_down\ until=[0-9-]+T[0-9:]+Z$ ]] && echo yes || echo "$o")"
+check "limit notice" "notice: Codex usage limit reached; new tasks run on Claude until" "$(sed -n 2p <<<"$o" | sed 's/ until .*/ until/')"
+until=$(stget .breaker.cooldown_until); left=$(( $(ep "$until") - $(date +%s) ))
+check "limit cooldown 30 min" yes "$([ "$left" -gt 1700 ] && [ "$left" -le 1800 ] && echo yes || echo "$left")"
+check "route while cooling" "claude cooling until $until" "$(cxs route write)"
+check "limit while cooling is silent" 1 "$(cxs result limit | wc -l | tr -d ' ')"
+stedit '.breaker.cooldown_until = "2020-01-01T00:00:00Z"'
+cxs task T-3 executor=codex status=running >/dev/null
+check "probe waits for running tasks" "claude probe waits for running tasks" "$(cxs route write)"
+cxs task T-3 status=accepted >/dev/null
+check "cooldown over -> probe" probe "$(cxs route write)"
+check "probing state" probing "$(stget .breaker.state)"
+check "one probe in flight" "claude probe in flight" "$(cxs route read)"
+cxs result limit >/dev/null
+check "probe limit doubles cooldown" "cooling_down 60" "$(stget '"\(.breaker.state) \(.breaker.cooldown_minutes_current)"')"
+left=$(( $(ep "$(stget .breaker.cooldown_until)") - $(date +%s) ))
+check "doubled cooldown applied" yes "$([ "$left" -gt 3500 ] && [ "$left" -le 3600 ] && echo yes || echo "$left")"
+stedit '.breaker.cooldown_until = "2020-01-01T00:00:00Z" | .breaker.cooldown_minutes_current = 200'
+cxs route write >/dev/null; cxs result limit >/dev/null
+check "cooldown capped at 240" 240 "$(stget .breaker.cooldown_minutes_current)"
+stedit '.breaker.cooldown_until = "2020-01-01T00:00:00Z"'
+cxs route write >/dev/null
+check "probe blocked frees the slot" "breaker=cooling_down until=" "$(cxs result blocked | sed 's/until=.*/until=/')"
+check "next task probes again" probe "$(cxs route write --key T-9)"
+check "probe key stored" T-9 "$(stget .breaker.probe_key)"
+check "other key's ok is not the probe" "breaker=probing" "$(cxs result ok --key T-8)"
+check "other key's limit is only recorded" "breaker=probing|limit" "$(cxs result limit --key T-8)|$(stget .breaker.last_error_class)"
+check "probe ok -> available + notice" $'breaker=available\nnotice: Codex is available again; eligible tasks go to Codex' "$(cxs result ok --key T-9)"
+check "cooldown reset" 30 "$(stget .breaker.cooldown_minutes_current)"
+check "timeout while available keeps breaker" "breaker=available" "$(cxs result timeout --key T-9)"
+stedit '.breaker.state = "cooling_down" | .breaker.cooldown_until = "2020-01-01T00:00:00Z"'
+cxs route write --key T-10 >/dev/null
+check "probe timeout frees the slot" "breaker=cooling_down until=|30" "$(cxs result timeout --key T-10 | sed 's/until=.*/until=/')|$(stget .breaker.cooldown_minutes_current)"
+check "limit with parsed reset" "breaker=cooling_down until=2099-11-30T12:05:00Z" "$(cxs result limit reset=2099-11-30T12:05:00Z | head -n1)"
+stedit '.breaker.state = "available"'
+check "model keeps breaker + notice" $'breaker=available\nnotice: Codex model for tier light is not available; that tier uses the Codex default model this session' "$(cxs result model light)"
+check "model sets model_error_seen" true "$(jq -r .model_error_seen "$cache" | tr -d '\r')"
+check "model notice once per tier" "breaker=available" "$(cxs result model light)"
+for c in transient timeout invalid blocked failed rejected; do cxs result "$c" >/dev/null; done
+check "other classes keep breaker" "available rejected" "$(stget '"\(.breaker.state) \(.breaker.last_error_class)"')"
+check "sandbox once is silent" "breaker=available" "$(cxs result sandbox)"
+check "sandbox once keeps write" codex "$(cxs route write)"
+check "sandbox twice disables write" $'breaker=available\nnotice: Codex could not write twice; implementation tasks stay on Claude for the rest of this session' "$(cxs result sandbox)"
+check "route write after sandbox" "claude write disabled" "$(cxs route write)"
+check "route read after sandbox" codex "$(cxs route read)"
+check "re-probe keeps write off after sandbox" "write=false" "$(cxs probe)"
+printf 'proactive_usage_check=true\nusage_threshold_percent=60\n' > "$cfile"
+cxs usage >/dev/null
+check "route usage below threshold" "claude usage below threshold" "$(cxs route read)"
+stedit '.usage.remaining_percent = null | .usage.checked_at_tasks = -10'
+check "route re-reads usage every 10 tasks" "claude usage below threshold|58" "$(cxs route read)|$(stget .usage.remaining_percent)"
+rm -f "$cfile"
+check "auth -> auth_lost + notice" $'breaker=auth_lost\nnotice: Codex sign-in lost; all tasks run on Claude for the rest of this session (run: !codex login)' "$(cxs result auth)"
+check "route auth_lost" "claude auth_lost" "$(cxs route read)"
+check "limit after auth_lost" "breaker=auth_lost" "$(cxs result limit)"
+check "show is state JSON" auth_lost "$(cxs show | jq -r .breaker.state | tr -d '\r')"
+cxs result bogus; check "result bad class rejected" 2 "$?"
+CLAUDE_CODE_SESSION_ID= bash "$here/bin/foreman-codex.sh" route write 2>/dev/null; check "codex no session id exits 1" 1 "$?"
+flag on; flag off
+check "foreman-state off clears codex state" no "$([ -e "$cst" ] && echo yes || echo no)"
+cxs mode on >/dev/null; touch -t 202001010000 "$cst"; oldc="$s/codex-old.json"; touch -t 202001010000 "$oldc"
+start startup >/dev/null
+check "stale codex state pruned" no "$([ -e "$oldc" ] && echo yes || echo no)"
+check "own codex state kept" yes "$([ -e "$cst" ] && echo yes || echo no)"
+cxs clear
+
+# Model mapping from the fixture catalog (config model gpt-6.1-terra)
+rm -f "$cache"
+check "models generates" $'changed=true\nmapping: light=gpt-6-luna/low standard=default/medium deep=default/xhigh' "$(cxs models)"
+check "yaml source and models" "model/list|gpt-6.2-sol, gpt-6.2-astra" \
+  "$(sed -n 's/^source: \([^ ]*\).*/\1/p' "$yaml" | tr -d '\r')|$(sed -n 's/^available_models: \[\(.*\)\]/\1/p' "$yaml" | cut -d, -f1-2)"
+check "hidden mini excluded" no "$(grep -q 'gpt-6-mini' "$yaml" && echo yes || echo no)"
+check "tier light" "--model gpt-6-luna --effort low" "$(cxs tier light)"
+check "tier standard" "--effort medium" "$(cxs tier standard)"
+check "tier deep" "--effort xhigh" "$(cxs tier deep)"
+cxs tier huge; check "tier bad name rejected" 2 "$?"
+gen() { sed -n 's/^generated_at: //p' "$yaml" | tr -d '\r'; }
+setgen() { sed "s/^generated_at: .*/generated_at: $1/" "$yaml" > "$yaml.t" && mv "$yaml.t" "$yaml"; }
+recent=$(jq -nr 'now - 86400 | floor | todate' | tr -d '\r')
+setgen "$recent"
+check "models reused when fresh" "changed=false|$recent" "$(cxs models | head -n1)|$(gen)"
+setgen 2020-01-01T00:00:00Z
+check "models regenerated when old" "changed=false|new" "$(cxs models | head -n1)|$([ "$(gen)" != 2020-01-01T00:00:00Z ] && echo new)"
+setgen "$recent"; echo "codex-cli 1.0.2" > "$cx/bin/version"
+cxs models >/dev/null
+check "models regenerated on codex version" "new|codex-cli 1.0.2" "$([ "$(gen)" != "$recent" ] && echo new)|$(sed -n 's/^codex_version: //p' "$yaml" | tr -d '\r"')"
+setgen "$recent"; echo '{"model_error_seen":true}' > "$cache"
+cxs models >/dev/null
+check "models regenerated after a model error" "new false" "$([ "$(gen)" != "$recent" ] && echo new) $(jq -r .model_error_seen "$cache" | tr -d '\r')"
+setgen "$recent"
+check "models --refresh forces" new "$(cxs models --refresh >/dev/null; [ "$(gen)" != "$recent" ] && echo new)"
+check "pin a tier" "mapping: light=gpt-6-luna/low standard=default/medium deep=gpt-6.2-astra/high" "$(cxs models --pin deep gpt-6.2-astra high)"
+check "pinned tier survives refresh" $'changed=false\nmapping: light=gpt-6-luna/low standard=default/medium deep=gpt-6.2-astra/high' "$(cxs models --refresh)"
+check "tier deep pinned" "--model gpt-6.2-astra --effort high" "$(cxs tier deep)"
+cxs models --pin deep gpt-6.2-astra mega >/dev/null; check "pin bad effort rejected" 2 "$?"
+cxs models --pin light gpt-gone low >/dev/null
+check "pinned model gone: rule mapping + warning" $'changed=false\nmapping: light=gpt-6-luna/low standard=default/medium deep=gpt-6.2-astra/high\nwarning: pinned light model gpt-gone is not in the catalog; using gpt-6-luna/low' "$(cxs models --refresh)"
+check "pinned entry kept in the file" yes "$(grep -qE '^  light: +\{ model: gpt-gone, effort: low, pinned: true \}' "$yaml" && echo yes || echo no)"
+check "tier uses rule for a gone pin" "--model gpt-6-luna --effort low" "$(cxs tier light)"
+cxs models --pin light default low >/dev/null
+check "pin default model" "--effort low" "$(cxs tier light)"
+printf '{"error":"timeout"}' > "$cx/cat-bad.json"
+g0=$(gen)
+check "catalog failure keeps the existing mapping" $'changed=false\nmapping: light=default/low standard=default/medium deep=gpt-6.2-astra/high\nwarning: catalog read failed; keeping existing mapping' "$(cat=$cx/cat-bad.json cxs models --refresh)"
+check "catalog failure leaves the file" "model/list|$g0" "$(sed -n 's/^source: \([^ ]*\).*/\1/p' "$yaml" | tr -d '\r')|$(gen)"
+echo '{"model_error_seen":true}' > "$cache"
+cat=$cx/cat-bad.json cxs models >/dev/null
+check "catalog failure keeps the model-error trigger" true "$(jq -r .model_error_seen "$cache" | tr -d '\r')"
+cxs models >/dev/null
+check "next good read clears it" false "$(jq -r .model_error_seen "$cache" | tr -d '\r')"
+rm -f "$yaml"
+check "fallback on catalog error" $'changed=true\nmapping: light=default/low standard=default/medium deep=default/high\nwarning: model catalog unavailable (timeout); fallback mapping written' "$(cat=$cx/cat-bad.json cxs models)"
+check "fallback source" fallback "$(sed -n 's/^source: \([^ ]*\).*/\1/p' "$yaml" | tr -d '\r')"
+cxs models --pin deep gpt-6.2-astra high >/dev/null
+check "fallback rewrite keeps pinned tiers" "mapping: light=default/low standard=default/medium deep=gpt-6.2-astra/high" "$(cat=$cx/cat-bad.json cxs models --refresh | sed -n 2p)"
+rm -f "$yaml"; printf '{"models":[]}' > "$cx/cat-empty.json"
+check "fallback on empty catalog" "mapping: light=default/low standard=default/medium deep=default/high" "$(cat=$cx/cat-empty.json cxs models | sed -n 2p)"
+rm -f "$yaml"
+jq '.models |= map(select(.id | test("luna") | not))' "$fx/catalog.json" | tr -d '\r' > "$cx/cat-noluna.json"
+check "no light model: default/low" "mapping: light=default/low standard=default/medium deep=default/xhigh" "$(cat=$cx/cat-noluna.json cxs models | sed -n 2p)"
+rm -f "$yaml"
+jq '.models = [{id: "gpt-5.3-codex-spark", model: "gpt-5.3-codex-spark", hidden: false, isDefault: false, supportedReasoningEfforts: [{reasoningEffort: "low"}]}] + .models' \
+  "$fx/catalog.json" | tr -d '\r' > "$cx/cat-spark.json"
+check "visible spark listed first is not light" "mapping: light=gpt-6-luna/low standard=default/medium deep=default/xhigh" "$(cat=$cx/cat-spark.json cxs models | sed -n 2p)"
+rm -f "$yaml"
+jq '.models |= map(if .id == "gpt-6-luna" then .supportedReasoningEfforts = [{reasoningEffort: "high"}, {reasoningEffort: "medium"}] else . end)
+  | .models |= map(if .isDefault then .supportedReasoningEfforts = [{reasoningEffort: "low"}, {reasoningEffort: "high"}] else . end)' \
+  "$fx/catalog.json" | tr -d '\r' > "$cx/cat-var.json"
+printf 'model = "not-in-catalog"\n' > "$cx/home/config.toml"
+check "light lowest effort; deep from isDefault" "mapping: light=gpt-6-luna/medium standard=default/medium deep=default/high" "$(cat=$cx/cat-var.json cxs models | sed -n 2p)"
+cxs mode on >/dev/null
+cxs result model light >/dev/null
+check "disabled tier drops the model" "--effort medium" "$(cxs tier light)"
+cxs clear; rm -f "$yaml"
+check "tier without a mapping file" "--effort high" "$(cxs tier deep)"
+
+# Rollout lookup (model-of) and companion jobs, against fixture rollouts
+ra=01a22624-8cc1-7501-a148-000000000001 rb=01a22624-8cc1-7501-a148-000000000002 rc=01a22624-8cc1-7501-a148-000000000003
+rd="$cx/home/sessions/2026/11/29"; mkdir -p "$rd"
+tc() { printf '{"timestamp":"2026-11-29T07:11:01.410Z","type":"turn_context","payload":{"turn_id":"t","cwd":"C:\\\\repo","model":"%s","effort":"%s","collaboration_mode":{"mode":"default","settings":{"model":"%s","reasoning_effort":"%s"}}}}\n' "$1" "$2" "$1" "$2"; }
+msg() { printf '{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"--effort low\\nTASK: %s \\u2014 rename\\nGOAL: x"}]}}\n' "$1"; }
+done_ok='{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","duration_ms":7747}}'
+done_err='{"type":"event_msg","payload":{"type":"task_complete","turn_id":"t","error":{"message":"The model is not supported.","codex_error_info":"model_not_found"}}}'
+{ echo '{"type":"session_meta","payload":{"id":"x"}}'; msg T-12; tc gpt-6-luna low; echo "$done_ok"; } > "$rd/rollout-2026-11-29T10-11-16-$ra.jsonl"
+{ msg T-1; tc gpt-5.3-codex-spark medium; echo "$done_err"; } > "$rd/rollout-2026-11-29T10-10-59-$rb.jsonl"
+{ msg T-30; tc gpt-6.2-astra low; echo "$done_ok"; tc gpt-6.2-astra high; echo "$done_ok"; } > "$rd/rollout-2026-11-29T10-12-00-$rc.jsonl"
+check "model-of by task key" "model=gpt-6-luna effort=low error=none" "$(cxs model-of T-12)"
+check "model-of key is bounded" "model=gpt-5.3-codex-spark effort=medium error=model_not_found" "$(cxs model-of T-1)"
+check "model-of by thread id" "model=gpt-6-luna effort=low error=none" "$(cxs model-of $ra)"
+check "model-of last turn of a resumed thread" "model=gpt-6.2-astra effort=high error=none" "$(cxs model-of T-30)"
+check "model-of unknown key" unknown "$(cxs model-of T-99)"
+check "model-of --since" unknown "$(cxs model-of T-12 --since 2099-01-01T00:00:00Z)"
+check "job-find by rollout thread" "job=task-a status=completed thread=$ra elapsed=1m5s" "$(cxs job-find T-12)"
+check "job-find before the rollout" "job=task-new status=running thread=none elapsed=0s" "$(cxs job-find T-77 --since 2026-11-29T07:30:00Z)"
+check "job-find nothing" "job=none" "$(cxs job-find T-77 --since 2099-01-01T00:00:00Z)"
+check "job-find two candidates is none" "job=none" "$(cxs job-find T-77 --since 2026-11-29T07:00:00Z)"
+check "job-wait done" "job=task-a status=completed elapsed=1m5s" "$(cxs job-wait task-a)"
+check "job-wait default timeout" "job=task-run status=running elapsed=1200000ms timeout=true" "$(cxs job-wait task-run)"
+check "job-wait minutes" "job=task-run status=running elapsed=60000ms timeout=true" "$(cxs job-wait task-run 1)"
+check "job-wait unknown job" "job=task-gone status=unknown" "$(cxs job-wait task-gone)"
+o=$(cxs job-result task-a)
+check "job-result text + thread" "STATUS: done|thread=$ra" "$(head -n1 <<<"$o")|$(tail -n1 <<<"$o")"
+check "job-result classifies ok" ok "$(printf '%s\n' "$o" | cxs classify)"
+check "job-result missing job" "thread=none" "$(cxs job-result task-gone)"
+check "job-cancel" "cancelled=true" "$(FOREMAN_CODEX_COMPANION="$cx/plugin/scripts/codex-companion.mjs" cxs job-cancel task-run)"
+check "job-cancel failure" "cancelled=false" "$(cxs job-cancel task-gone)"
+
 # Behaviour rules: each phrase must stay in SKILL.md or a reference, so moving
 # a section into references/ keeps them; lines are joined so rewrapping is fine.
 ruletext=$(cat "$here/SKILL.md" "$here"/references/*.md | tr -s '\r\n\t ' ' ')

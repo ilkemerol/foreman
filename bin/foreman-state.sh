@@ -8,7 +8,7 @@
 #   on    session-wide mode; warns on stderr if worktree.baseRef is not "head"
 #   task  one-shot run; never downgrades an existing "on"; warns like on
 #   end   end of a one-shot run; removes a "task" flag and its board
-#   off   remove the flag and the board
+#   off   remove the flag and the board, and the Codex session state (foreman-codex.sh clear)
 #   get   print the current mode (on|task|off)
 # Board:  add <type> <job> [stage]   add a row, print its number (stage: queued)
 #         agent <n> <agent id>       record the spawned agent's id
@@ -84,7 +84,7 @@ case "${1:-get}" in
   on)   printf on > "$f"; warn_base ;;
   task) [ "$cur" = on ] || printf task > "$f"; warn_base ;;
   end)  if [ "$cur" = task ]; then lock; rm -f "$f" "$b"; fi ;;
-  off)  lock; rm -f "$f" "$b" ;;
+  off)  lock; rm -f "$f" "$b"; bash "$(dirname "$0")/foreman-codex.sh" clear 2>/dev/null ;;
   get)  case "$cur" in on|task) echo "$cur" ;; *) echo off ;; esac ;;
 
   add)
