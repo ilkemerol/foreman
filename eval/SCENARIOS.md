@@ -220,7 +220,7 @@ skill. Run each in a fresh session; FAIL conditions are the regressions to catch
 45. **Limit error.** A fake Codex result with "You've reached your usage
     limit ... try again at <time>": `classify` gives `limit reset=<iso>`,
     `result limit reset=<iso> --key <key>` moves the breaker to `cooling_down`, one notice line names the reset
-    time, the piece goes to a Claude agent and the next `route` prints
+    time (a full rate-limit window's `resetsAt` first, else that text time), the piece goes to a Claude agent and the next `route` prints
     `claude cooling ...`. FAIL: a retry on Codex, or a notice per task.
 46. **Probe after cooldown.** After the cooldown, with no Codex task running,
     `route ... --key <key>` prints `probe`: that task runs alone; `ok` puts the breaker back to `available`; a second

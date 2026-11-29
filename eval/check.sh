@@ -584,6 +584,20 @@ stedit '.breaker.state = "cooling_down" | .breaker.cooldown_until = "2020-01-01T
 cxs route write --key T-10 >/dev/null
 check "probe timeout frees the slot" "breaker=cooling_down until=|30" "$(cxs result timeout --key T-10 | sed 's/until=.*/until=/')|$(stget .breaker.cooldown_minutes_current)"
 check "limit with parsed reset" "breaker=cooling_down until=2099-11-30T12:05:00Z" "$(cxs result limit reset=2099-11-30T12:05:00Z | head -n1)"
+# rateLimits resetsAt of a full window beats the text reset; read failure, no full window or a past one fall back
+rlw() { printf '{"rateLimits":{"primary":{"usedPercent":%s,"resetsAt":%s},"secondary":{"usedPercent":%s,"resetsAt":%s}},"rateLimitReachedType":%s}' "$@" > "$cx/rl2.json"; }
+rlw 100 4070908800 9 4102444800 '"rate_limit_reached"'
+check "resetsAt beats text reset" "breaker=cooling_down until=2099-01-01T00:00:00Z" "$(rl=$cx/rl2.json cxs result limit reset=2099-11-30T12:05:00Z | head -n1)"
+rlw 42 4102444800 100 4070995200 '"workspace_member_usage_limit_reached"'
+check "full secondary window picked" "breaker=cooling_down until=2099-01-02T00:00:00Z" "$(rl=$cx/rl2.json cxs result limit | head -n1)"
+rlw 100 946684800 9 4102444800 null
+check "past resetsAt ignored" "breaker=cooling_down until=2099-11-30T12:05:00Z" "$(rl=$cx/rl2.json cxs result limit reset=2099-11-30T12:05:00Z | head -n1)"
+printf '{"error":"boom"}' > "$cx/rl2.json"
+check "rateLimits failure -> text reset" "breaker=cooling_down until=2099-11-30T12:05:00Z" "$(rl=$cx/rl2.json cxs result limit reset=2099-11-30T12:05:00Z | head -n1)"
+rl=$cx/rl2.json cxs result limit >/dev/null; left=$(( $(ep "$(stget .breaker.cooldown_until)") - $(date +%s) ))
+check "no reset anywhere -> cooldown" yes "$([ "$left" -gt 1700 ] && [ "$left" -le 1800 ] && echo yes || echo "$left")"
+stedit '.breaker.state = "probing" | .breaker.probe_key = null'; rlw 100 4070908800 9 4102444800 null
+check "probe with known reset does not double" "2099-01-01T00:00:00Z 30" "$(rl=$cx/rl2.json cxs result limit >/dev/null; stget '"\(.breaker.cooldown_until) \(.breaker.cooldown_minutes_current)"')"
 stedit '.breaker.state = "available"'
 check "model keeps breaker + notice" $'breaker=available\nnotice: Codex model for tier light is not available; that tier uses the Codex default model this session' "$(cxs result model light)"
 check "model sets model_error_seen" true "$(jq -r .model_error_seen "$cache" | tr -d '\r')"

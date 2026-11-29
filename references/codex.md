@@ -25,7 +25,7 @@ values); the script reads the rest.
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `codex_default` * | `ask` | `ask` / `on` / `off`; `on` and `off` skip the consent question |
-| `cooldown_minutes` | 30 | Wait after a limit error with no parsable reset time |
+| `cooldown_minutes` | 30 | Wait after a limit error with no known reset time |
 | `cooldown_max_minutes` | 240 | Cap for the doubling after failed probes |
 | `max_codex_retries` * | 2 | Retry rounds after the first; 2 = 3 rounds in all |
 | `max_parallel_codex` | 2 | Codex tasks at once (`route` enforces it) |
@@ -164,7 +164,8 @@ Classify the text as it comes, and keep it in
 | classify -` (rescue text: Write the file, then `classify <file>`). Then at
 once `result <class> [detail] --key <key>`: for `model` the detail is the
 tier; for `limit reset=<iso>` it is `reset=<iso>`, and the notice gives that
-time. Pass a `notice:` line on. Then:
+time (`result limit` first takes the reset from Codex's rate limits, on every
+OS). Pass a `notice:` line on. Then:
 - `ok` - *Verification*.
 - `limit`, `auth`, `sandbox`, `blocked`, `failed` - *Hand over to Claude*,
   with Codex's SUMMARY and OPEN_QUESTIONS in the brief. A task that needs

@@ -144,6 +144,11 @@ usage_fetch() { # quota line from the app-server (slow: run it outside the state
   l=$(tmo 30 node "$here/codex-usage.mjs" "${a[@]}" 2>/dev/null | tr -d '\r' | head -n1)
   echo "${l:-unknown}"
 }
+limit_reset() { # ISO end of the full rateLimits window, or nothing (slow: outside the lock)
+  local a=(--reset)
+  [ -n "${FOREMAN_CODEX_RATELIMITS:-}" ] && a+=(--fixture "$FOREMAN_CODEX_RATELIMITS")
+  tmo 30 node "$here/codex-usage.mjs" "${a[@]}" 2>/dev/null | tr -d '\r' | head -n1
+}
 usage_store() { # quota line -> session state (caller holds the lock)
   local r; r=$(printf '%s' "$1" | sed -n 's/^remaining=\([0-9]*\)%.*/\1/p')
   put --arg at "$(now_iso)" --arg r "$r" '.usage.last_checked_at = $at
@@ -320,6 +325,8 @@ case "$cmd" in
     done
     case "$cls" in ok|limit|auth|model|sandbox|transient|timeout|invalid|blocked|failed|rejected) ;;
       *) die "usage: result ok|limit|auth|model|sandbox|transient|timeout|invalid|blocked|failed|rejected [detail] [--key <key>]" ;; esac
+    # the rateLimits reset beats the text one: same on every OS, read before taking the lock
+    [ "$cls" = limit ] && { r=$(limit_reset); [ -n "$r" ] && det="reset=$r"; }
     lock
     IFS='|' read -r bst cur sf pk <<< "$(get '[.breaker.state, .breaker.cooldown_minutes_current, .sandbox_failures // 0, .breaker.probe_key // ""] | join("|")')"
     base=$(conf cooldown_minutes); max=$(conf cooldown_max_minutes); notice=
@@ -335,9 +342,12 @@ case "$cmd" in
       limit)
         # another task's limit during a probe is only recorded: the probe decides
         if [ "$bst" != auth_lost ] && { [ "$bst" != probing ] || [ "$isprobe" = true ]; }; then
-          [ "$isprobe" = true ] && { cur=$((cur * 2)); [ "$cur" -gt "$max" ] && cur=$max; }
           r=${det#reset=}; re=$(epoch "$r")
-          if [ -n "$re" ] && [ "$re" -gt "$(date +%s)" ]; then until=$(iso_of "$re"); else until=$(iso_of $(( $(date +%s) + cur * 60 ))); fi
+          if [ -n "$re" ] && [ "$re" -gt "$(date +%s)" ]; then until=$(iso_of "$re") # a known reset: no cap, no doubling
+          else
+            [ "$isprobe" = true ] && { cur=$((cur * 2)); [ "$cur" -gt "$max" ] && cur=$max; }
+            until=$(iso_of $(( $(date +%s) + cur * 60 )))
+          fi
           put --arg u "$until" --argjson c "$cur" '.breaker |= (.state = "cooling_down" | .cooldown_until = $u | .cooldown_minutes_current = $c | .probe_key = null)'
           [ "$bst" = cooling_down ] || notice="Codex usage limit reached; new tasks run on Claude until $until"
         fi ;;
