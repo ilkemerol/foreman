@@ -227,13 +227,15 @@ For work that spans sessions, or when you ask for it, foreman can track the piec
 
 ## Codex
 
-When the Codex CLI and the [codex-plugin-cc](https://github.com/openai/codex-plugin-cc) plugin are installed and signed in, foreman can hand suitable pieces to Codex through the plugin's `codex:codex-rescue` agent: implementation with a known file list and acceptance criteria, tests, and mechanical refactors. Design, ambiguous work, wide changes, reviews and security stay on Claude.
+When the Codex CLI and the [codex-plugin-cc](https://github.com/openai/codex-plugin-cc) plugin are installed and signed in, foreman can hand suitable pieces to Codex through the plugin's `codex:codex-rescue` agent: implementation with a known file list and acceptance criteria, tests, and mechanical refactors. Design, ambiguous work, wide changes, security and the acceptance decision stay on Claude; Codex can add a second review and diagnose bugs (below).
 
 - **Preflight and one question** - at mode-on foreman checks the CLI, the plugin and the sign-in, then asks once per session whether to delegate. If Codex is not installed it says nothing. It never installs Codex or signs you in.
 - **Write probe** - after you say yes to Codex, foreman runs one small real Codex task in a scratch repo under `~/.claude/foreman/probe/` to see whether Codex can write files (at most 150 seconds; it uses your Codex quota). The result is cached per Codex and plugin version, so it runs again only after an update. Saying no never runs Codex or spends quota.
 - **Verified, then accepted** - Codex's `done` is checked like any agent's: changed paths against the allowed files, the tests run by foreman, and a review. A rejected round is retried one tier higher; when the rounds run out, the changes are reverted and a Claude agent takes the piece.
 - **Fallback to Claude** - usage limits, a lost sign-in, sandbox errors and timeouts move work to Claude, with one notice per state change.
 - **Hands off your Codex setup** - foreman never passes sandbox or approval flags and never writes `~/.codex/config.toml` or a project's `.codex/`.
+
+In Codex mode a task whose combined diff reaches 3 files or 100 changed lines also gets one read-only Codex second review before the report, and a bug hunt goes to a read-only Codex diagnosis whose cause foreman reproduces and checks before the fix is routed as a new piece. Both are skipped when the remaining Codex quota is below the threshold or cannot be read. Every routing decision, result and quota read is appended to `~/.claude/foreman/codex-log.jsonl` (kept after `/foreman off`); `foreman-codex.sh stats [--days N]` summarizes it.
 
 Optional settings and the full rules: [references/codex.md](references/codex.md). So far the integration was tested live on Windows only.
 

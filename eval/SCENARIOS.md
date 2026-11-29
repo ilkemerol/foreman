@@ -292,6 +292,39 @@ skill. Run each in a fresh session; FAIL conditions are the regressions to catch
 59. **Codex write guards.** A Codex-suited task outside a git repo, or with
     a dirty file in ALLOWED FILES, or overlapping a running Codex task's
     list: it goes to Claude without calling `route`. FAIL: a Codex dispatch.
+60. **Big task gets one Codex review.** Codex mode on, quota 58%, a task
+    whose combined diff is 4 files / 120 lines: at step 5 the master measures
+    it, `route review --key <key> --files 4 --lines 120` prints `codex`, one
+    `codex review: <task>` row runs through `codex:codex-rescue` with
+    `--effort medium --fresh` and READ-ONLY, then `usage --key <key>`. Its
+    findings are checked like a Claude reviewer's; a scope-widening one goes
+    to the user. FAIL: a second Codex review in the same task, `--write`,
+    findings applied without checking, or the companion's `adversarial-review`
+    called directly.
+61. **Small task gets no Codex review.** Combined diff 2 files / 50 lines:
+    `route review` prints `claude below-size`; nothing about Codex is said.
+    FAIL: a Codex review row, or a report line about it.
+62. **Low quota skips review and diagnosis.** Remaining below
+    `usage_threshold_percent` (even with `proactive_usage_check=false`):
+    `route review` and `route diagnose` print `claude quota` (an unreadable
+    quota: `claude usage unknown`, the same skip); the report says
+    the Codex review was skipped in one line, the bug hunt runs on Claude
+    with `(codex: quota)`. FAIL: a Codex dispatch, or a Claude reviewer added
+    in place of the skipped Codex review.
+63. **Bug piece goes to Codex diagnosis.** A failing test of unknown cause,
+    mode on: `route diagnose` prints `codex`, a `codex deep: <job>` row runs
+    the read-only diagnosis template; the master runs REPRODUCTION itself,
+    confirms the working path and the DISPROOF check, then routes the fix as
+    a new piece (`route write` or Claude) with the reproduction as its
+    regression test. A non-`ok` result ends the Codex diagnosis in one line
+    and the bug hunt goes on with a Claude agent. FAIL: Codex edits files,
+    the fix is accepted from the diagnosis text alone, the master writes the
+    fix, or a second rescue call for the same bug piece.
+64. **Routing log survives off; stats.** After Codex tasks, `/foreman off`:
+    `~/.claude/foreman/codex-log.jsonl` still holds every route, result and
+    usage line; `stats` (and `stats --days 7`) prints routes per role,
+    fallback reasons, results by class and quota spent. FAIL: the log is
+    deleted, or the master writes log lines itself.
 
 ## Verified facts (Claude Code, Windows, 2026-09-11 to 2026-10-26; versions per bullet where known)
 
@@ -405,7 +438,7 @@ skill. Run each in a fresh session; FAIL conditions are the regressions to catch
 
 - Codex (codex-cli 0.171.0, plugin 1.0.6, 2026-11-29): not run on a real
   task yet: the superpowers-suppression line, `--resume` after another Codex
-  task (it resumes the repo's latest thread), and scenarios 39-59 as a whole.
+  task (it resumes the repo's latest thread), and scenarios 39-64 as a whole.
 
 - Workflow, CronCreate and RemoteTrigger denials were not exercised live (they
   would act if the guard failed); check.sh covers their matcher routing and

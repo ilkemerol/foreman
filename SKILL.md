@@ -70,8 +70,8 @@ start, stop, hide and show it yourself, only at the two moments below:
 bash "${CLAUDE_SKILL_DIR}/bin/foreman-vision.sh" status|start|stop|others|hide|show
 ```
 
-Ask every question and option label below in the conversation's language
-(Turkish in a Turkish session); the quoted wording is the English example.
+Ask every question and option label below in the conversation's language;
+the quoted wording is the English example.
 
 - **Mode turns on** - after `on`, or after `task` when the mode was `off`
   before it (a one-shot that joins an open run or runs under `on` asks
@@ -163,8 +163,7 @@ A `/foreman <skill>` one-shot, or any skill the user runs while the mode is
    | Multi-step work, 3+ files, shell, tests, commits, research | `general-purpose` |
    | Codex-routed | `codex:codex-rescue` |
 
-   - **No caveman plugin?** Its `caveman:*` types are missing; use the type
-     after "or".
+   - **No caveman plugin?** Use the type after "or".
    - **Research goes with the implementer.** When a change is clearly wanted,
      the implementing agent does its own bounded research. Spawn a separate
      investigation only when its answer could change *what* gets built or how
@@ -176,9 +175,9 @@ A `/foreman <skill>` one-shot, or any skill the user runs while the mode is
      may pass `model: "sonnet"` or `"haiku"`. Ambiguous design, investigation
      and bug hunts keep the default.
    - **Effort per piece** (this skill asks for it explicitly): pass
-     `effort: "low"` for mechanical pieces (locating, renames, 1-2 file
-     edits), `effort: "xhigh"` for ambiguous design, investigation and bug
-     hunts; leave it unset otherwise; never `max` unless the user asks.
+     `effort: "low"` for mechanical pieces, `effort: "xhigh"` for ambiguous
+     design, investigation and bug hunts; leave it unset otherwise; never
+     `max` unless the user asks.
    - **Same file, two agents:** sequence them, or give each
      `isolation: "worktree"`. A worktree agent's changes live on its own
      branch - land the commit the review passed (note its sha when
@@ -229,7 +228,8 @@ A `/foreman <skill>` one-shot, or any skill the user runs while the mode is
    Read the task's combined diff, committed or not, plus new untracked files
    (`git status --untracked-files=all`), confirm every accepted
    piece's change is still there, and run the project's check once. A piece
-   whose change is gone goes back to an agent. Then report the outcome first,
+   whose change is gone goes back to an agent. In Codex mode, run its second
+   review here, with one piece too (`references/codex.md`). Then report the outcome first,
    anything that failed (with
    evidence), what you verified and what stays not verified, then open
    decisions - every `needs-decision` and scope-widening follow-up the user

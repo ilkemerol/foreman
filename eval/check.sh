@@ -538,6 +538,7 @@ check "conf defaults" "cooldown_minutes=30|max_parallel_codex=2|codex_task_timeo
 
 # Routing and the breaker
 check "route mode off" "claude mode off" "$(cxs route write)"
+check "route review/diagnose mode off" "claude mode off|claude mode off" "$(cxs route review --key R-0 --files 9 --lines 900)|$(cxs route diagnose --key D-0)"
 check "mode on" on "$(cxs mode on)"
 check "route write" codex "$(cxs route write)"
 check "route read" codex "$(cxs route read)"
@@ -616,14 +617,62 @@ check "route usage below threshold" "claude usage below threshold" "$(cxs route 
 stedit '.usage.remaining_percent = null | .usage.checked_at_tasks = -10'
 check "route re-reads usage every 10 tasks" "claude usage below threshold|58" "$(cxs route read)|$(stget .usage.remaining_percent)"
 rm -f "$cfile"
+
+# Codex review (size + quota gate) and diagnosis (quota gate); the routing log and stats
+lg="$CLAUDE_CONFIG_DIR/foreman/codex-log.jsonl"
+lgq() { tr -d '\r' < "$lg" | jq -r "$1" | tr -d '\r' | paste -sd'|' -; }
+check "route review below size" "claude below-size" "$(cxs route review --key R-1 --files 2 --lines 50)"
+check "route review 3 files" codex "$(cxs route review --key R-2 --files 3 --lines 0)"
+check "route review 100 lines" codex "$(cxs route review --key R-3 --files 1 --lines 100)"
+cxs route review --key R-x; check "route review needs sizes" 2 "$?"
+cxs route review --key R-x --files 3 --lines; check "route flag without value exits 2" 2 "$?"
+cxs result ok --key; check "result --key without value exits 2" 2 "$?"
+check "review size conf" "claude below-size" "$(printf 'review_min_files=5\n' > "$cfile"; cxs route review --key R-5 --files 4 --lines 0)"
+printf 'usage_threshold_percent=60\n' > "$cfile" # proactive_usage_check stays false: review/diagnose read the quota anyway
+check "route review quota" "claude quota" "$(cxs route review --key R-4 --files 5 --lines 0)"
+check "route diagnose quota" "claude quota" "$(cxs route diagnose --key D-1)"
+check "route read has no quota gate without proactive check" codex "$(cxs route read)"
+check "quota unknown skips review and diagnose" "claude usage unknown|claude usage unknown" "$(rl=$cx/rl-bad.json cxs route review --key R-6 --files 3 --lines 0)|$(rl=$cx/rl-bad.json cxs route diagnose --key D-2)"
+rm -f "$cfile"
+check "route diagnose" codex "$(cxs route diagnose --key D-3)"
+check "conf review defaults" "review_min_files=3|review_min_lines=100|review_effort=medium" "$(cxs conf | grep '^review_' | paste -sd'|' -)"
+check "conf review_effort invalid" "review_effort=medium" "$(printf 'review_effort=max\n' > "$cfile"; cxs conf | grep '^review_effort='; rm -f "$cfile")"
+check "log route lines" "review claude below-size|review codex |diagnose claude quota|diagnose claude usage unknown" \
+  "$(lgq 'select(.ev == "route" and (.key == "R-1" or .key == "R-2" or .key == "D-1" or .key == "D-2")) | "\(.role) \(.outcome) \(.reason)"')"
+check "log route has ts and sid" "eval-sess yes" "$(lgq 'select(.key == "R-2" and .ev == "route") | "\(.sid) \(if (.ts | test("^[0-9-]+T[0-9:]+Z$")) then "yes" else "no" end)"')"
+check "below-size reads no quota" "" "$(lgq 'select(.ev == "usage" and .key == "R-1") | .remaining')"
+rlw 50 4102444800 9 4102444800 null
+check "usage --key after" "remaining=50% secondary=91% resets=2100-01-01T00:00:00Z" "$(rl=$cx/rl2.json cxs usage --key R-2)"
+check "log usage before/after" "before 58|after 50" "$(lgq 'select(.ev == "usage" and .key == "R-2") | "\(.phase) \(.remaining)"')"
+cxs task R-2 executor=codex tier=review effort=medium model_actual=gpt-6-luna dispatched_at="$(jq -nr 'now - 5 | floor | todate' | tr -d '\r')" >/dev/null
+cxs result ok --key R-2 >/dev/null
+check "log result line" "ok review medium gpt-6-luna yes" \
+  "$(lgq 'select(.ev == "result" and .key == "R-2") | "\(.class) \(.tier) \(.effort) \(.model_actual) \(if (.duration_s | tonumber) >= 5 then "yes" else .duration_s end)"')"
+stedit '.sandbox_failures = 0 | .codex_write = true'
+cxs result sandbox --key R-3 >/dev/null; cxs result sandbox --key D-3 >/dev/null
+check "read-only roles skip the write cut" "0 true" "$(stget '"\(.sandbox_failures) \(.codex_write)"')"
+stedit '.sandbox_failures = 2 | .codex_write = false'
+rlw 30 4102444800 9 4102444800 null; rl=$cx/rl2.json cxs usage --key R-3 >/dev/null # quota rose (reset): counts as 0, not -12
+o=$(cxs stats)
+check "stats header counts every entry" "period=all entries=$(wc -l < "$lg" | tr -d ' ')" "$(head -n1 <<<"$o")"
+check "stats route review" "route review: claude=5 codex=2" "$(grep '^route review:' <<<"$o")"
+check "stats route diagnose" "route diagnose: claude=3 codex=1" "$(grep '^route diagnose:' <<<"$o")"
+check "stats fallback reasons" yes "$(grep -q '^fallback reasons: .*below-size=2' <<<"$o" && grep -q 'quota=2' <<<"$o" && grep -q 'usage unknown=2' <<<"$o" && echo yes || echo "$o")"
+check "stats results by class" yes "$(grep -qE '^results: .*ok=[0-9]+' <<<"$o" && echo yes || echo "$o")"
+check "stats quota spent" "quota spent by review/diagnose: <=8% (shared quota) over 2 tasks" "$(grep '^quota spent' <<<"$o")"
+check "stats --days" "period=last 1 days" "$(cxs stats --days 1 | head -n1 | sed 's/ entries=.*//')"
+cxs stats --days x >/dev/null; check "stats bad days rejected" 2 "$?"
 check "auth -> auth_lost + notice" $'breaker=auth_lost\nnotice: Codex sign-in lost; all tasks run on Claude for the rest of this session (run: !codex login)' "$(cxs result auth)"
 check "route auth_lost" "claude auth_lost" "$(cxs route read)"
+check "route review/diagnose auth_lost" "claude auth_lost|claude auth_lost" "$(cxs route review --key R-7 --files 9 --lines 900)|$(cxs route diagnose --key D-4)"
 check "limit after auth_lost" "breaker=auth_lost" "$(cxs result limit)"
 check "show is state JSON" auth_lost "$(cxs show | jq -r .breaker.state | tr -d '\r')"
 cxs result bogus; check "result bad class rejected" 2 "$?"
 CLAUDE_CODE_SESSION_ID= bash "$here/bin/foreman-codex.sh" route write 2>/dev/null; check "codex no session id exits 1" 1 "$?"
 flag on; flag off
 check "foreman-state off clears codex state" no "$([ -e "$cst" ] && echo yes || echo no)"
+nlog=$(wc -l < "$lg"); cxs clear
+check "off and clear keep the routing log" "$nlog" "$(wc -l < "$lg" 2>/dev/null)"
 cxs mode on >/dev/null; touch -t 202001010000 "$cst"; oldc="$s/codex-old.json"; touch -t 202001010000 "$oldc"
 start startup >/dev/null
 check "stale codex state pruned" no "$([ -e "$oldc" ] && echo yes || echo no)"

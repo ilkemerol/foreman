@@ -9,11 +9,13 @@
 #   foreman/codex-models.yaml       tier -> model/effort (bin/codex-models.mjs)
 #   foreman/codex.conf              optional key=value settings (see `conf`)
 #   foreman/probe/                  write-probe scratch repo, recreated per probe
+#   foreman/codex-log.jsonl         append-only routing log (route, result, usage); `stats` reads it, clear/off keep it
 #
 # Commands: preflight | probe [--force] | models [--refresh | --pin <tier> <model|default> <effort>]
-#   | tier <light|standard|deep> | mode [on|off] | route <write|read> [--key <key>] | classify [file|-]
+#   | tier <light|standard|deep> | mode [on|off] | route <write|read|diagnose> [--key <key>]
+#   | route review --key <key> --files <n> --lines <n> | classify [file|-]
 #   | result <class> [detail] [--key <key>] | task <key> [k=v ...] | model-of <key|thread-id> [--since <iso>]
-#   | usage | job-find <key> [--since <iso>] | job-wait <jobId> [minutes] | job-result <jobId>
+#   | usage [--key <key>] | stats [--days <n>] | job-find <key> [--since <iso>] | job-wait <jobId> [minutes] | job-result <jobId>
 #   | job-cancel <jobId> | conf | show | clear
 #
 # External calls, overridable for tests: codex (PATH), plugin root (CLAUDE_CONFIG_DIR's
@@ -30,11 +32,12 @@ st="$sdir/codex-$sid.json"
 cache="$fdir/codex-cache.json"
 yaml="$fdir/codex-models.yaml"
 confile="$fdir/codex.conf"
+logf="$fdir/codex-log.jsonl"
 probe="$fdir/probe"
 chome="${CODEX_HOME:-$HOME/.codex}"
 mkdir -p "$sdir" || exit 1
 
-CONF_KEYS="codex_default cooldown_minutes cooldown_max_minutes max_codex_retries max_parallel_codex proactive_usage_check usage_threshold_percent refresh_days codex_task_timeout_minutes"
+CONF_KEYS="codex_default cooldown_minutes cooldown_max_minutes max_codex_retries max_parallel_codex proactive_usage_check usage_threshold_percent refresh_days codex_task_timeout_minutes review_min_files review_min_lines review_effort"
 FIELDS=" executor tier effort model_requested model_actual dispatched_at attempts status fallback_from reason agent_id "
 UUID='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 
@@ -52,16 +55,22 @@ conf() { # key -> effective value (codex.conf over the built-in default)
     codex_default) d=ask ;; cooldown_minutes) d=30 ;; cooldown_max_minutes) d=240 ;;
     max_codex_retries) d=2 ;; max_parallel_codex) d=2 ;; proactive_usage_check) d=false ;;
     usage_threshold_percent) d=15 ;; refresh_days) d=7 ;; codex_task_timeout_minutes) d=20 ;;
+    review_min_files) d=3 ;; review_min_lines) d=100 ;; review_effort) d=medium ;;
     *) return 1 ;;
   esac
   v=$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$confile" 2>/dev/null | tr -d '\r' | sed 's/[[:space:]]*$//' | tail -n1)
   case "$d" in
     ask) case "$v" in ask|on|off) ;; *) v=$d ;; esac ;;
     false) case "$v" in true|false) ;; *) v=$d ;; esac ;;
+    medium) case "$v" in none|minimal|low|medium|high|xhigh) ;; *) v=$d ;; esac ;;
     *) [[ $v =~ ^[0-9]+$ ]] || v=$d ;;
   esac
   echo "$v"
 }
+
+# shortcut: no rotation, and appends take no lock, so concurrent writers can tear a line (stats skips
+# torn lines); add rotation and a lock once the file passes ~5 MB or stats gets slow
+logev() { j -cn --arg ts "$(now_iso)" --arg sid "$sid" "$@" '$ARGS.named' >> "$logf" 2>/dev/null; }
 
 lock() { # serialize state writes; a lock dir older than ~6s is a dead writer's
   until mkdir "$st.lock" 2>/dev/null; do
@@ -149,8 +158,9 @@ limit_reset() { # ISO end of the full rateLimits window, or nothing (slow: outsi
   [ -n "${FOREMAN_CODEX_RATELIMITS:-}" ] && a+=(--fixture "$FOREMAN_CODEX_RATELIMITS")
   tmo 30 node "$here/codex-usage.mjs" "${a[@]}" 2>/dev/null | tr -d '\r' | head -n1
 }
-usage_store() { # quota line -> session state (caller holds the lock)
+usage_store() { # quota line [key] [phase] -> session state + log (caller holds the lock)
   local r; r=$(printf '%s' "$1" | sed -n 's/^remaining=\([0-9]*\)%.*/\1/p')
+  logev --arg ev usage --arg key "${2:-}" --arg phase "${3:-}" --arg remaining "${r:-unknown}"
   put --arg at "$(now_iso)" --arg r "$r" '.usage.last_checked_at = $at
     | .usage.remaining_percent = (if $r == "" then null else ($r | tonumber) end)
     | .usage.checked_at_tasks = ([.tasks[] | select(.executor == "codex")] | length)'
@@ -259,36 +269,64 @@ case "$cmd" in
     ;;
   route)
     need_sid
-    case "${2:-}" in write|read) ;; *) die "usage: route write|read [--key <key>]" ;; esac
-    key=; [ "${3:-}" = --key ] && key=$(printf '%s' "${4:-}" | tr -cd 'A-Za-z0-9_.-')
+    role=${2:-}
+    case "$role" in write|read|review|diagnose) ;; *) die "usage: route write|read|diagnose [--key <key>] | route review --key <key> --files <n> --lines <n>" ;; esac
+    key= files= lines=
+    set -- "${@:3}"
+    while [ $# -gt 0 ]; do
+      [ $# -ge 2 ] || die "route: $1 needs a value"
+      case "$1" in
+        --key) key=$(printf '%s' "${2:-}" | tr -cd 'A-Za-z0-9_.-') ;;
+        --files) files=${2:-} ;;
+        --lines) lines=${2:-} ;;
+        *) die "route: unknown argument $1" ;;
+      esac
+      shift 2
+    done
+    [ "$role" = review ] && { [[ $files =~ ^[0-9]+$ ]] && [[ $lines =~ ^[0-9]+$ ]] || die "usage: route review --key <key> --files <n> --lines <n>"; }
+    rout() { # print the decision, log it, stop
+      local o=${1%% *} r=; [ "$o" != "$1" ] && r=${1#* }
+      # a read-only role's record lets `result` keep its sandbox class off the write cut
+      case "$role:$o" in review:codex|review:probe|diagnose:codex|diagnose:probe)
+        [ -n "$key" ] && put --arg k "$key" --arg r "$role" '.tasks[$k] = ((.tasks[$k] // {}) + {role: $r})' ;; esac
+      logev --arg ev route --arg key "$key" --arg role "$role" --arg outcome "$o" --arg reason "$r"
+      echo "$1"; exit 0
+    }
     rd() { get '[.codex_mode, .breaker.state, (.breaker.cooldown_until // ""), (.codex_write | tostring),
       (.usage.remaining_percent // "" | tostring), ([.tasks[] | select(.executor == "codex" and .status == "running")] | length),
       ([.tasks[] | select(.executor == "codex")] | length), (.usage.checked_at_tasks // 0)] | join("|")'; }
+    small=false
+    [ "$role" = review ] && [ "$files" -lt "$(conf review_min_files)" ] && [ "$lines" -lt "$(conf review_min_lines)" ] && small=true
     # The quota read is slow, so it runs before the lock; its result is stored under the lock.
-    l=
-    if [ "$(conf proactive_usage_check)" = true ]; then
-      IFS='|' read -r mode _ _ _ _ _ ntasks checked <<< "$(rd)"
-      [ "$mode" = on ] && [ $((ntasks - checked)) -ge 10 ] && l=$(usage_fetch)
-    fi
+    # review and diagnose always read it (quota gate); write and read only with proactive_usage_check.
+    l= gate=false
+    IFS='|' read -r mode _ _ _ _ _ ntasks checked <<< "$(rd)"
+    case "$role" in
+      review|diagnose) gate=true; [ "$mode" = on ] && [ "$small" = false ] && l=$(usage_fetch) ;;
+      *) [ "$(conf proactive_usage_check)" = true ] && { gate=true; [ "$mode" = on ] && [ $((ntasks - checked)) -ge 10 ] && l=$(usage_fetch); } ;;
+    esac
     lock
-    [ -n "$l" ] && usage_store "$l"
+    case "$role" in review|diagnose) [ -n "$l" ] && usage_store "$l" "$key" before ;; *) [ -n "$l" ] && usage_store "$l" ;; esac
     IFS='|' read -r mode bst until cw rem running ntasks checked <<< "$(rd)"
-    [ "$mode" = on ] || { echo "claude mode off"; exit 0; }
-    [ "$bst" = auth_lost ] && { echo "claude auth_lost"; exit 0; }
+    [ "$mode" = on ] || rout "claude mode off"
+    [ "$bst" = auth_lost ] && rout "claude auth_lost"
     ue=$(epoch "$until"); now=$(date +%s)
-    [ "$bst" = cooling_down ] && [ "${ue:-0}" -gt "$now" ] && { echo "claude cooling until $until"; exit 0; }
-    [ "$2" = write ] && [ "$cw" = null ] && { echo "claude write unknown"; exit 0; } # not probed this session
-    [ "$2" = write ] && [ "$cw" != true ] && { echo "claude write disabled"; exit 0; }
-    [ "$(conf proactive_usage_check)" = true ] && [ -n "$rem" ] && [ "$rem" -lt "$(conf usage_threshold_percent)" ] &&
-      { echo "claude usage below threshold"; exit 0; }
-    [ "$running" -ge "$(conf max_parallel_codex)" ] && { echo "claude max parallel reached"; exit 0; }
+    [ "$bst" = cooling_down ] && [ "${ue:-0}" -gt "$now" ] && rout "claude cooling until $until"
+    [ "$role" = write ] && [ "$cw" = null ] && rout "claude write unknown" # not probed this session
+    [ "$role" = write ] && [ "$cw" != true ] && rout "claude write disabled"
+    [ "$small" = true ] && rout "claude below-size"
+    case "$role" in review|diagnose) [ -z "$rem" ] && rout "claude usage unknown" ;; esac
+    if [ "$gate" = true ] && [ -n "$rem" ] && [ "$rem" -lt "$(conf usage_threshold_percent)" ]; then
+      case "$role" in review|diagnose) rout "claude quota" ;; *) rout "claude usage below threshold" ;; esac
+    fi
+    [ "$running" -ge "$(conf max_parallel_codex)" ] && rout "claude max parallel reached"
     case "$bst" in
       cooling_down) # cooldown over: this task is the one probe, sent alone
-        [ "$running" -gt 0 ] && { echo "claude probe waits for running tasks"; exit 0; }
+        [ "$running" -gt 0 ] && rout "claude probe waits for running tasks"
         put --arg k "$key" '.breaker.state = "probing" | .breaker.probe_key = (if $k == "" then null else $k end)'
-        echo probe ;;
-      probing) echo "claude probe in flight" ;;
-      *) echo codex ;;
+        rout probe ;;
+      probing) rout "claude probe in flight" ;;
+      *) rout codex ;;
     esac
     ;;
   classify)
@@ -321,7 +359,10 @@ case "$cmd" in
     cls=${2:-}; det= key=
     set -- "${@:3}"
     while [ $# -gt 0 ]; do
-      case "$1" in --key) key=$(printf '%s' "${2:-}" | tr -cd 'A-Za-z0-9_.-'); shift 2 ;; *) det=$1; shift ;; esac
+      case "$1" in
+        --key) [ $# -ge 2 ] || die "result: --key needs a value"; key=$(printf '%s' "$2" | tr -cd 'A-Za-z0-9_.-'); shift 2 ;;
+        *) det=$1; shift ;;
+      esac
     done
     case "$cls" in ok|limit|auth|model|sandbox|transient|timeout|invalid|blocked|failed|rejected) ;;
       *) die "usage: result ok|limit|auth|model|sandbox|transient|timeout|invalid|blocked|failed|rejected [detail] [--key <key>]" ;; esac
@@ -355,9 +396,12 @@ case "$cmd" in
         put '.breaker.state = "auth_lost" | .breaker.cooldown_until = null | .breaker.probe_key = null'
         [ "$bst" = auth_lost ] || notice="Codex sign-in lost; all tasks run on Claude for the rest of this session (run: !codex login)" ;;
       sandbox)
+        # review and diagnose run read-only by design: their denials say nothing about writing
+        case "$(get --arg k "$key" '.tasks[$k].role // ""')" in review|diagnose) ;; *)
         sf=$((sf + 1))
         put --argjson n "$sf" '.sandbox_failures = $n | if $n >= 2 then .codex_write = false else . end'
         [ "$sf" -eq 2 ] && notice="Codex could not write twice; implementation tasks stay on Claude for the rest of this session" ;;
+        esac ;;
       model)
         case "$det" in light|standard|deep) ;; *) die "usage: result model <light|standard|deep>" ;; esac
         cache_put '.model_error_seen = true'
@@ -368,6 +412,10 @@ case "$cmd" in
     esac
     # A probe that ended without proving anything frees its slot: the next eligible task probes again.
     case "$cls" in ok|limit|auth) ;; *) [ "$isprobe" = true ] && put --arg u "$(now_iso)" '.breaker.state = "cooling_down" | .breaker.cooldown_until = $u | .breaker.probe_key = null' ;; esac
+    # duration: this round, from the task's dispatched_at (empty when unknown)
+    IFS='|' read -r tt te tm td <<< "$(get --arg k "$key" '.tasks[$k] // {} | [.tier // "", .effort // "", .model_actual // "", .dispatched_at // ""] | join("|")')"
+    de=$(epoch "$td"); dur=; [ -n "$de" ] && dur=$(( $(date +%s) - de ))
+    logev --arg ev result --arg key "$key" --arg class "$cls" --arg tier "$tt" --arg effort "$te" --arg model_actual "$tm" --arg duration_s "$dur"
     breaker_line
     [ -n "$notice" ] && echo "notice: $notice"
     ;;
@@ -399,7 +447,31 @@ case "$cmd" in
     [ -n "$m" ] || { echo unknown; exit 0; }
     echo "model=$m effort=${e:-unknown} error=${err:-none}"
     ;;
-  usage) l=$(usage_fetch); [ -n "$sid" ] && { lock; usage_store "$l"; }; echo "$l" ;;
+  usage)
+    key=; [ "${2:-}" = --key ] && key=$(printf '%s' "${3:-}" | tr -cd 'A-Za-z0-9_.-') # --key: the read after a review/diagnosis
+    l=$(usage_fetch)
+    if [ -n "$sid" ]; then lock; usage_store "$l" "$key" "${key:+after}"; else logev --arg ev usage --arg remaining "$(printf '%s' "$l" | sed -n 's/^remaining=\([0-9]*\)%.*/\1/p')"; fi
+    echo "$l" ;;
+  stats)
+    days=; [ "${2:-}" = --days ] && days=${3:-}
+    [ -z "${2:-}" ] || [[ $days =~ ^[0-9]+$ ]] || die "usage: stats [--days <n>]"
+    [ -s "$logf" ] || { echo "no log yet: $logf"; exit 0; }
+    tr -d '\r' < "$logf" | j -nrR --arg days "$days" '
+      def ep: (. // "" | fromdateiso8601? // 0);
+      def cnt(f): group_by(f) | map("\(.[0] | f)=\(length)") | join(" ");
+      (if $days == "" then 0 else now - ($days | tonumber) * 86400 end) as $since
+      | [inputs | fromjson? // empty | select(type == "object" and (.ts | ep) >= $since)] as $e
+      | ($e | map(select(.ev == "route"))) as $r
+      | ([$r[] | select(.role == "review" or .role == "diagnose") | .key] | unique) as $ab
+      | ([$e[] | select(.ev == "usage" and ((.key // "") | IN($ab[]))) | select(.remaining | test("^[0-9]+$"))]
+         | group_by(.key) | map(select(length > 1) | [(.[0].remaining | tonumber) - (.[-1].remaining | tonumber), 0] | max)) as $spent
+      | "period=\(if $days == "" then "all" else "last \($days) days" end) entries=\($e | length)",
+        ($r | group_by(.role)[] | "route \(.[0].role): \(cnt(.outcome))"),
+        "fallback reasons: \([$r[] | select(.outcome == "claude") | .reason |= sub(" until .*"; "")] | group_by(.reason) | sort_by(-length) | .[:5]
+          | map("\(.[0].reason)=\(length)") | join(", ") | if . == "" then "none" else . end)",
+        "results: \([$e[] | select(.ev == "result")] | cnt(.class) | if . == "" then "none" else . end)",
+        "quota spent by review/diagnose: \(if ($spent | length) == 0 then "unknown" else "<=\($spent | add)% (shared quota) over \($spent | length) tasks" end)"'
+    ;;
   job-find)
     [ -n "${2:-}" ] || die "usage: job-find <key> [--since <iso>]"
     since=$(since_arg "${3:-}" "${4:-}")
@@ -438,5 +510,5 @@ case "$cmd" in
   conf) for k in $CONF_KEYS; do echo "$k=$(conf "$k")"; done ;;
   show) need_sid; state | j . ;;
   clear) need_sid; rm -f "$st" "$st.tmp" ;;
-  *) die "usage: foreman-codex.sh preflight|probe|models|tier|mode|route|classify|result|task|model-of|usage|job-find|job-wait|job-result|job-cancel|conf|show|clear" ;;
+  *) die "usage: foreman-codex.sh preflight|probe|models|tier|mode|route|classify|result|task|model-of|usage|stats|job-find|job-wait|job-result|job-cancel|conf|show|clear" ;;
 esac
