@@ -493,13 +493,24 @@ touch "$cx/bin/loggedout"
 check "preflight not logged in" $'off not-logged-in\n!codex login' "$(cxs preflight)"
 check "preflight records reason" "not-logged-in false" "$(stget '"\(.preflight.reason) \(.preflight.auth)"')"
 rm -f "$cx/bin/loggedout"
+# The mode-on call from SKILL.md, run as written with stand-ins for state and vision: one call, no probe
+mb="$cx/mb"; mkdir -p "$mb"
+printf '#!/usr/bin/env bash\necho "state $*"\n' > "$mb/foreman-state.sh"
+printf '#!/usr/bin/env bash\necho stopped\n' > "$mb/foreman-vision.sh"
+printf '#!/usr/bin/env bash\nexec bash "%s/bin/foreman-codex.sh" "$@"\n' "$here" > "$mb/foreman-codex.sh"
+modeon=$(sed -n '/^  bash "[$]{CLAUDE_SKILL_DIR}\/bin\/foreman-state.sh" <on|task>$/,/^  ```$/p' "$here/SKILL.md" | sed '$d; s/^  //; s#"[$]{CLAUDE_SKILL_DIR}/bin/#"$mb/#g; s/<on|task>/on/')
+mcall() { CLAUDE_CODE_SESSION_ID=$sid CODEX_HOME="$cx/home" PATH="$cx/bin:$nocodex" mb=$mb bash -c "$modeon" 2>/dev/null; }
+check "mode-on call runs no probe" no "$(grep -qw probe <<<"$modeon" && echo yes || echo no)"
+check "mode-on call: state, vision, codex_default, preflight" $'state on\nstopped\ncodex_default=ask\nok' "$(mcall)"
+check "mode-on call ran no Codex job" "no|null" "$([ -e "$cx/plugin/scripts/calls.log" ] && echo yes || echo no)|$(stget .codex_write)"
+check "mode-on call with codex_default=off skips preflight" $'state on\nstopped\ncodex_default=off' "$(printf 'codex_default=off\n' > "$cfile"; mcall; rm -f "$cfile")"
 check "preflight ok runs no probe" ok "$(cxs preflight)"
 check "preflight never runs the companion" "no|null" "$([ -e "$cx/plugin/scripts/calls.log" ] && echo yes || echo no)|$(stget .codex_write)"
 cxs mode on >/dev/null
 check "route write before the probe" "claude write unknown" "$(cxs route write)"
 cxs mode off >/dev/null
 check "probe after consent" "write=true" "$(cxs probe)"
-check "probe wrote into the probe repo" yes "$([ -s "$CLAUDE_CONFIG_DIR/foreman/probe/.foreman/codex-write-probe.txt" ] && [ -d "$CLAUDE_CONFIG_DIR/foreman/probe/.git" ] && echo yes)"
+check "probe wrote into its own probe repo" yes "$(set -- "$CLAUDE_CONFIG_DIR"/foreman/probe/run.*; [ $# -eq 1 ] && [ -s "$1/.foreman/codex-write-probe.txt" ] && [ -d "$1/.git" ] && echo yes)"
 check "probe cached per version" "true codex-cli 1.0.0 1.0.6" "$(jq -r '"\(.codex_write) \(.codex_version) \(.plugin_version)"' "$cache" | tr -d '\r')"
 check "probe sets the session write flag" true "$(stget .codex_write)"
 echo nowrite > "$cx/plugin/scripts/mode"
@@ -525,6 +536,14 @@ else calive=$(kill -0 "${cpid:-0}" 2>/dev/null && echo yes || echo no); fi
 check "probe timeout kills the process tree" "no|yes" "$calive|$([ -n "$cpid" ] && echo yes)"
 rm -f "$cx/plugin/scripts/mode"; echo "codex-cli 1.0.1" > "$cx/bin/version"
 check "cached probe restores the session flag" "write=true|true" "$(cxs probe)|$(stget .codex_write)"
+# An interrupted run's leftovers that cannot be removed (Windows: "Device or resource busy") must not
+# poison the next probe: an rm that always fails, an old run dir, and the 2.5.0 layout's .foreman as a file
+pr="$CLAUDE_CONFIG_DIR/foreman/probe"; mkdir -p "$cx/lockbin" "$pr/run.stale"; : > "$pr/.foreman"
+printf '#!/usr/bin/env bash\necho "rm: cannot remove: Device or resource busy" >&2\nexit 1\n' > "$cx/lockbin/rm"; chmod +x "$cx/lockbin/rm"
+touch -t 202001010000 "$pr/.foreman" "$pr/run.stale"
+check "probe survives a locked leftover" "write=true|kept" "$(cxpath="$cx/lockbin:$cx/bin:$nocodex" cxs probe --force)|$([ -e "$pr/.foreman" ] && [ -d "$pr/run.stale" ] && echo kept)"
+mkdir -p "$pr/run.peer" # a run another session just started
+check "probe sweeps old runs only" "swept|kept" "$(cxs probe --force >/dev/null; [ -e "$pr/.foreman" ] || [ -e "$pr/run.stale" ] || echo swept)|$([ -d "$pr/run.peer" ] && echo kept)"
 printf 'proactive_usage_check = true\n' > "$cfile"; n0=$(wc -l < "$cx/plugin/scripts/calls.log")
 check "preflight proactive usage" $'ok\nusage=58%' "$(cxs preflight)"
 check "preflight with usage runs no companion" "$n0" "$(wc -l < "$cx/plugin/scripts/calls.log")"
@@ -533,8 +552,21 @@ check "usage line" "remaining=58% secondary=91% resets=2100-01-01T00:00:00Z" "$(
 check "usage stored" 58 "$(stget .usage.remaining_percent)"
 printf '{"error":"timeout"}' > "$cx/rl-bad.json"
 check "usage failure is unknown" unknown "$(rl=$cx/rl-bad.json cxs usage)"
-check "conf defaults" "cooldown_minutes=30|max_parallel_codex=2|codex_task_timeout_minutes=20" \
+check "conf defaults" "cooldown_minutes=30|max_parallel_codex=3|codex_task_timeout_minutes=20" \
   "$(cxs conf | grep -E '^(cooldown_minutes|max_parallel_codex|codex_task_timeout_minutes)=' | paste -sd'|' -)"
+check "conf prints every key" "codex_default=ask|cooldown_minutes=30|cooldown_max_minutes=240|max_codex_retries=2|max_parallel_codex=3|proactive_usage_check=false|usage_threshold_percent=15|refresh_days=7|codex_task_timeout_minutes=20|review_min_files=3|review_min_lines=100|review_effort=medium" \
+  "$(cxs conf | paste -sd'|' -)"
+# one pass over the file: CRLF, spaces around =, trailing blanks, last line wins, comments, unknown keys,
+# an invalid value (default), a key that prefixes another, no final newline
+printf '# max_parallel_codex=9\r\n  max_parallel_codex = 4 \r\nmax_parallel_codex=5\t \r\ncodex_default = on\r\nproactive_usage_check=yes\nbogus_key=1\ncooldown_max_minutes=100\nreview_effort =high' > "$cfile"
+check "conf overrides" "codex_default=on|cooldown_minutes=30|cooldown_max_minutes=100|max_parallel_codex=5|proactive_usage_check=false|review_effort=high" \
+  "$(cxs conf | grep -E '^(codex_default|cooldown_minutes|cooldown_max_minutes|max_parallel_codex|proactive_usage_check|review_effort)=' | paste -sd'|' -)"
+check "conf one key" "max_parallel_codex=5|review_effort=high" "$(cxs conf max_parallel_codex)|$(cxs conf review_effort)"
+cxs conf bogus_key >/dev/null; check "conf unknown key exits 2" 2 "$?"
+check "conf ignores an inherited cv_ env var" "codex_default=ask" "$(rm -f "$cfile"; export cv_codex_default=on; cxs conf codex_default)"
+printf 'codex_task_timeout_minutes=2\n' > "$cfile" # a $(conf ...) inside a command sees the file too
+check "job-wait honors a conf override" "job=task-run status=running elapsed=120000ms timeout=true" "$(cxs job-wait task-run)"
+rm -f "$cfile"
 
 # Routing and the breaker
 check "route mode off" "claude mode off" "$(cxs route write)"
@@ -545,7 +577,9 @@ check "route read" codex "$(cxs route read)"
 check "task record" '{"executor":"codex","tier":"light","attempts":1,"status":"running"}' \
   "$(cxs task T-1 executor=codex tier=light attempts=1 status=running)"
 cxs task T-2 executor=codex status=running >/dev/null
-check "route max parallel" "claude max parallel reached" "$(cxs route read)"
+check "route write with 2 running" codex "$(cxs route write)"
+cxs task T-3 executor=codex status=running >/dev/null
+check "route max parallel at 3 running" "claude max parallel reached" "$(cxs route write)"
 check "task update merges" '{"executor":"codex","status":"accepted"}' "$(cxs task T-2 status=accepted)"
 cxs task T-1 status=accepted >/dev/null
 cxs task T-1 bogus=1; check "task bad field rejected" 2 "$?"
@@ -679,6 +713,18 @@ check "stale codex state pruned" no "$([ -e "$oldc" ] && echo yes || echo no)"
 check "own codex state kept" yes "$([ -e "$cst" ] && echo yes || echo no)"
 cxs clear
 
+# The deferred write probe after consent: never beside other Codex jobs; the real chain
+# (after the stats checks: these routes would change the fallback-reason ranking)
+cxs mode on >/dev/null
+for k in W-1 W-2 W-3; do cxs task "$k" executor=codex status=running >/dev/null; done
+check "write unknown at max parallel runs no probe" "claude max parallel reached" "$(cxs route write --key W-4)"
+cxs task W-2 status=accepted >/dev/null; cxs task W-3 status=accepted >/dev/null
+check "write probe waits for running tasks" "claude write probe waits" "$(cxs route write --key W-4)"
+cxs task W-1 status=accepted >/dev/null; rm -f "$cache"; n0=$(wc -l < "$cx/plugin/scripts/calls.log")
+check "deferred probe chain: unknown, probe, codex" "claude write unknown|write=true|codex|1" \
+  "$(cxs route write --key W-4)|$(cxs probe)|$(cxs route write --key W-4)|$(( $(wc -l < "$cx/plugin/scripts/calls.log") - n0 ))"
+cxs clear
+
 # Model mapping from the fixture catalog (config model gpt-6.1-terra)
 rm -f "$cache"
 check "models generates" $'changed=true\nmapping: light=gpt-6-luna/low standard=default/medium deep=default/xhigh' "$(cxs models)"
@@ -807,6 +853,8 @@ has_rule "vision language" "in the conversation's language"
 has_rule "vision hide beside others" 'never offer `stop`' 'On yes run `hide`' 'run `show`'
 has_rule "vision show after start" 'once it succeeds run `show` too' 'unless it prints an error'
 has_rule "vision failed status" 'A failed `status`' 'pass its message on and ask nothing'
+has_rule "mode-on reads no codex.md" 'read `references/codex.md` only at the first Codex dispatch' 'One Bash call'
+has_rule "write probe at the first write task" '`claude write unknown` - no write probe yet this session: run `probe`, then `route write` again' 'only while no other Codex task runs' '`claude write probe waits`'
 has_rule "plan-marked parallel" 'Plan-marked parallel tasks run in parallel' 'each with `isolation: "worktree"`' 'land them one at a time' 'not a BASE..HEAD range'
 has_rule "A2 land reviewed sha" 'land the commit the review passed' 'commits added since get reviewed first'
 has_rule "A3 untracked in combined diff" '`git status --untracked-files=all`'
@@ -827,9 +875,10 @@ for r in called-skills one-shot beads wiring; do
   check "SKILL.md points to $r" yes "$(grep -qF "references/$r.md" "$here/SKILL.md" && echo yes || echo no)"
 done
 
-# ceiling = words after the 1.12.0 shrink + 15%; prune before raising it
+# ceiling = words after the 1.12.0 shrink + 15%, plus 162 for the mode-on call and Codex consent rules
+# moved in from references/codex.md (2.6.0) so mode-on reads no reference; prune before raising it
 words=$(wc -w < "$here/SKILL.md" | tr -d ' \r')
-check "SKILL.md word ceiling" yes "$([ "$words" -le 2958 ] && echo yes || echo "no ($words words > 2958)")"
+check "SKILL.md word ceiling" yes "$([ "$words" -le 3120 ] && echo yes || echo "no ($words words > 3120)")"
 
 echo "foreman eval: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

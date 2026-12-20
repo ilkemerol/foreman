@@ -8,7 +8,7 @@
 #   foreman/codex-cache.json        per Codex/plugin version: write probe, model_error_seen
 #   foreman/codex-models.yaml       tier -> model/effort (bin/codex-models.mjs)
 #   foreman/codex.conf              optional key=value settings (see `conf`)
-#   foreman/probe/                  write-probe scratch repo, recreated per probe
+#   foreman/probe/run.*/            write-probe scratch repos, a fresh one per probe (old ones swept)
 #   foreman/codex-log.jsonl         append-only routing log (route, result, usage); `stats` reads it, clear/off keep it
 #
 # Commands: preflight | probe [--force] | models [--refresh | --pin <tier> <model|default> <effort>]
@@ -16,7 +16,7 @@
 #   | route review --key <key> --files <n> --lines <n> | classify [file|-]
 #   | result <class> [detail] [--key <key>] | task <key> [k=v ...] | model-of <key|thread-id> [--since <iso>]
 #   | usage [--key <key>] | stats [--days <n>] | job-find <key> [--since <iso>] | job-wait <jobId> [minutes] | job-result <jobId>
-#   | job-cancel <jobId> | conf | show | clear
+#   | job-cancel <jobId> | conf [<key>] | show | clear
 #
 # External calls, overridable for tests: codex (PATH), plugin root (CLAUDE_CONFIG_DIR's
 # plugins/installed_plugins.json), FOREMAN_CODEX_COMPANION (companion .mjs path),
@@ -24,7 +24,7 @@
 # FOREMAN_CODEX_PROBE_TIMEOUT (seconds, default 150), CODEX_HOME (config.toml, sessions/).
 
 here="$(cd "$(dirname "$0")" && pwd)"
-sid=$(printf '%s' "${CLAUDE_CODE_SESSION_ID:-}" | tr -cd 'a-zA-Z0-9-')
+sid=${CLAUDE_CODE_SESSION_ID//[^a-zA-Z0-9-]/} # builtins at startup: every fork costs ~50 ms on Windows
 cfg="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 fdir="$cfg/foreman"
 sdir="$fdir/state"
@@ -35,7 +35,7 @@ confile="$fdir/codex.conf"
 logf="$fdir/codex-log.jsonl"
 probe="$fdir/probe"
 chome="${CODEX_HOME:-$HOME/.codex}"
-mkdir -p "$sdir" || exit 1
+[ -d "$sdir" ] || mkdir -p "$sdir" || exit 1
 
 CONF_KEYS="codex_default cooldown_minutes cooldown_max_minutes max_codex_retries max_parallel_codex proactive_usage_check usage_threshold_percent refresh_days codex_task_timeout_minutes review_min_files review_min_lines review_effort"
 FIELDS=" executor tier effort model_requested model_actual dispatched_at attempts status fallback_from reason agent_id "
@@ -49,16 +49,29 @@ epoch() { j -nr --arg t "$1" '$t | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601' 2>
 die() { echo "foreman-codex: $1" >&2; exit "${2:-2}"; }
 need_sid() { [ -n "$sid" ] || die "no session id" 1; }
 
+conf_load() { # one pass over codex.conf with builtins only (forks are slow on Windows); last line per key wins
+  local line k v
+  for k in $CONF_KEYS; do unset "cv_$k"; done # an inherited cv_* env var must not pose as a setting
+  [ -r "$confile" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line//$'\r'/}
+    [[ $line =~ ^[[:space:]]*([a-z_]+)[[:space:]]*=[[:space:]]*(.*)$ ]] || continue
+    k=${BASH_REMATCH[1]} v=${BASH_REMATCH[2]}
+    case " $CONF_KEYS " in *" $k "*) printf -v "cv_$k" '%s' "${v%"${v##*[![:space:]]}"}" ;; esac
+  done < "$confile"
+}
+conf_load
+
 conf() { # key -> effective value (codex.conf over the built-in default)
-  local d v
+  local d v n="cv_$1"
   case "$1" in
     codex_default) d=ask ;; cooldown_minutes) d=30 ;; cooldown_max_minutes) d=240 ;;
-    max_codex_retries) d=2 ;; max_parallel_codex) d=2 ;; proactive_usage_check) d=false ;;
+    max_codex_retries) d=2 ;; max_parallel_codex) d=3 ;; proactive_usage_check) d=false ;;
     usage_threshold_percent) d=15 ;; refresh_days) d=7 ;; codex_task_timeout_minutes) d=20 ;;
     review_min_files) d=3 ;; review_min_lines) d=100 ;; review_effort) d=medium ;;
     *) return 1 ;;
   esac
-  v=$(sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$confile" 2>/dev/null | tr -d '\r' | sed 's/[[:space:]]*$//' | tail -n1)
+  v=${!n:-}
   case "$d" in
     ask) case "$v" in ask|on|off) ;; *) v=$d ;; esac ;;
     false) case "$v" in true|false) ;; *) v=$d ;; esac ;;
@@ -124,22 +137,26 @@ run_tree() { # <seconds> <cmd...>: run, and at the deadline kill the whole proce
 }
 
 do_probe() { # [--force] -> write=true|false, cached per Codex + plugin version; write=unknown (not cached) when the run did not finish
-  local cv pv w tok ok=false comp rc=1
+  local cv pv w tok ok=false comp pd rc=1
   cv=$(codex_version); pv=$(plugin_version)
   if [ "${1:-}" != --force ] && [ "$(cache_get '.codex_version // ""')" = "$cv" ] && [ "$(cache_get '.plugin_version // ""')" = "$pv" ]; then
     w=$(cache_get '.codex_write'); case "$w" in true|false) echo "write=$w"; return ;; esac
   fi
   comp=$(companion)
-  rm -rf "$probe"; mkdir -p "$probe" && git -C "$probe" init -q >/dev/null 2>&1
+  # A fresh repo per run: an interrupted run can leave its dir locked ("Device or resource busy" on
+  # Windows), so old runs are only swept, best effort; past 10 min, so another session's run keeps its own.
+  find "$probe" -mindepth 1 -maxdepth 1 -mmin +10 -exec rm -rf {} + >/dev/null 2>&1
+  pd=$(mkdir -p "$probe" && mktemp -d "$probe/run.XXXXXX") || { echo "write=unknown"; return; }
+  git -C "$pd" init -q >/dev/null 2>&1
   tok="foreman-probe-$(date +%s)-$RANDOM$RANDOM"
   # Run from the probe repo so the companion files the job under it, not the user's workspace.
   if [ -f "$comp" ]; then
-    ( cd "$probe" && run_tree "${FOREMAN_CODEX_PROBE_TIMEOUT:-150}" node "$comp" task --write --effort low --cwd "$probe" \
+    ( cd "$pd" && run_tree "${FOREMAN_CODEX_PROBE_TIMEOUT:-150}" node "$comp" task --write --effort low --cwd "$pd" \
       "Create the file .foreman/codex-write-probe.txt containing exactly this one line: $tok
 Do nothing else. Do not commit. Do not use skills, plugins or their workflows (e.g. superpowers brainstorming/planning); do the task directly." ) >/dev/null 2>&1
     rc=$?
   fi
-  grep -qsF "$tok" "$probe/.foreman/codex-write-probe.txt" && ok=true
+  grep -qsF "$tok" "$pd/.foreman/codex-write-probe.txt" && ok=true
   # Only a finished run (companion exit 0) without the file is a real negative worth caching.
   [ "$ok" = true ] || [ "$rc" -eq 0 ] || { echo "write=unknown"; return; }
   cache_put --arg cv "$cv" --arg pv "$pv" --argjson w "$ok" --arg at "$(now_iso)" \
@@ -312,14 +329,17 @@ case "$cmd" in
     [ "$bst" = auth_lost ] && rout "claude auth_lost"
     ue=$(epoch "$until"); now=$(date +%s)
     [ "$bst" = cooling_down ] && [ "${ue:-0}" -gt "$now" ] && rout "claude cooling until $until"
-    [ "$role" = write ] && [ "$cw" = null ] && rout "claude write unknown" # not probed this session
-    [ "$role" = write ] && [ "$cw" != true ] && rout "claude write disabled"
+    [ "$role" = write ] && [ "$cw" != true ] && [ "$cw" != null ] && rout "claude write disabled"
     [ "$small" = true ] && rout "claude below-size"
     case "$role" in review|diagnose) [ -z "$rem" ] && rout "claude usage unknown" ;; esac
     if [ "$gate" = true ] && [ -n "$rem" ] && [ "$rem" -lt "$(conf usage_threshold_percent)" ]; then
       case "$role" in review|diagnose) rout "claude quota" ;; *) rout "claude usage below threshold" ;; esac
     fi
     [ "$running" -ge "$(conf max_parallel_codex)" ] && rout "claude max parallel reached"
+    if [ "$role" = write ] && [ "$cw" = null ]; then # not probed this session: the write probe is one more Codex job, so it runs alone
+      [ "$running" -eq 0 ] && [ "$bst" = available ] && rout "claude write unknown"
+      rout "claude write probe waits"
+    fi
     case "$bst" in
       cooling_down) # cooldown over: this task is the one probe, sent alone
         [ "$running" -gt 0 ] && rout "claude probe waits for running tasks"
@@ -507,7 +527,9 @@ case "$cmd" in
       j -r 'if .status == "cancelled" then "cancelled=true" else "cancelled=false" end' 2>/dev/null)
     echo "${out:-cancelled=false}"
     ;;
-  conf) for k in $CONF_KEYS; do echo "$k=$(conf "$k")"; done ;;
+  conf) # [key]: key=value lines, every key or the one asked
+    [ -z "${2:-}" ] || [[ " $CONF_KEYS " == *" $2 "* ]] || die "usage: conf [$(printf '%s' "$CONF_KEYS" | tr ' ' '|')]"
+    for k in ${2:-$CONF_KEYS}; do printf '%s=' "$k"; conf "$k"; done ;;
   show) need_sid; state | j . ;;
   clear) need_sid; rm -f "$st" "$st.tmp" ;;
   *) die "usage: foreman-codex.sh preflight|probe|models|tier|mode|route|classify|result|task|model-of|usage|stats|job-find|job-wait|job-result|job-cancel|conf|show|clear" ;;

@@ -4,7 +4,7 @@ description: Orchestrator mode - the main session plans and delegates the task's
 argument-hint: "on | off | status | <task> | <skill> <args>"
 disable-model-invocation: true
 metadata:
-  version: "2.5.0"
+  version: "2.6.0"
   tags: [orchestration, subagents, delegation, beads, statusline, claude-code]
 ---
 
@@ -43,7 +43,7 @@ block. On no change nothing.
 | Arguments | Do this |
 |-----------|---------|
 | *(empty)* | Print the usage below and stop. Nothing else - no flag, no mode. |
-| `on` | `foreman-state.sh on`. Mode is on for every task in this session until `off`. Confirm in one line, then offer the live view (see *foreman-vision*). |
+| `on` | The mode-on call (see *foreman-vision*) runs `foreman-state.sh on`. Mode is on for every task in this session until `off`. Confirm in one line. |
 | `off` | If the board has unfinished rows, paste `show` first. Then `foreman-state.sh off` (clears the board). Return to normal behavior. Confirm in one line, then offer to hide this session's floor or stop the live view (see *foreman-vision*). |
 | `status` | Run `foreman-state.sh get` and `show`; reply with the mode and the table. Change nothing. |
 | Anything else: `<skill> <args>` or `<task>` | One-shot: read `references/one-shot.md` before acting. A skill only when the first word exactly matches one in your available-skills list; an ordinary verb (`run`, `loop`, `design`, `schedule`, `simplify`) followed by a sentence is a task. If unsure, ask. |
@@ -75,7 +75,29 @@ the quoted wording is the English example.
 
 - **Mode turns on** - after `on`, or after `task` when the mode was `off`
   before it (a one-shot that joins an open run or runs under `on` asks
-  nothing). Run Codex preflight (`references/codex.md`). Run `status`:
+  nothing). One Bash call, with `on` or `task`:
+
+  ```bash
+  bash "${CLAUDE_SKILL_DIR}/bin/foreman-state.sh" <on|task>
+  bash "${CLAUDE_SKILL_DIR}/bin/foreman-vision.sh" status
+  c=$(bash "${CLAUDE_SKILL_DIR}/bin/foreman-codex.sh" conf codex_default); echo "$c"
+  [ "$c" = codex_default=off ] || bash "${CLAUDE_SKILL_DIR}/bin/foreman-codex.sh" preflight
+  ```
+
+  Codex (read `references/codex.md` only at the first Codex dispatch); if
+  this session ran a preflight before, keep its mode and ask nothing:
+  `codex_default=off` or `off not-installed` - nothing about Codex. Another
+  `off <reason>` - its hint in one line. `ok` with `on` - `mode on`. `ok`
+  with `ask` - the vision question's AskUserQuestion call (or one of its
+  own) asks "Codex is available. Should I delegate suitable tasks to Codex
+  agents in this session?" (with `usage=` when printed) - "Yes, delegate
+  suitable tasks to Codex" / "No, Claude only". Yes - `mode on`; No or no
+  answer - `mode off`. After `mode on`, run `models` in the same call as any
+  vision `start`/`show`, and pass each warning on in one line;
+  `changed=false` - the mapping goes into your confirm line, `changed=true` -
+  *Preflight and consent* in `references/codex.md`.
+
+  Vision `status`:
   - `not installed` - say nothing about it.
   - `running <url>` - run `show` (an earlier `off` may have hidden this
     session's floor; say nothing about it unless it prints an error), then

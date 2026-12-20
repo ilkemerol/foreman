@@ -51,8 +51,9 @@ the repo clone at `~/.claude/skills/foreman`. `~/.claude` stands for
   `~/.claude/foreman/`: `codex.conf` (optional settings), `codex-models.yaml`
   (tier mapping, `pinned` tiers kept), `codex-cache.json` (write-probe result
   per Codex/plugin version), `state/codex-<sid>.json` (session state;
-  `foreman-state.sh off` runs `foreman-codex.sh clear`) and `probe/` (scratch
-  git repo for the write probe, recreated per probe). It reads the plugin from
+  `foreman-state.sh off` runs `foreman-codex.sh clear`) and `probe/` (a fresh
+  scratch git repo per write probe; runs older than 10 minutes are swept). It
+  reads the plugin from
   `~/.claude/plugins/installed_plugins.json` (`codex@openai-codex`, runtime
   `<installPath>/scripts/codex-companion.mjs`) and rollouts under
   `${CODEX_HOME:-~/.codex}/sessions`; it never writes `~/.codex/config.toml`

@@ -1,10 +1,11 @@
 # Foreman with Codex
 
-Read by the master at mode-on (`SKILL.md` *foreman-vision*, "Mode turns on")
-for the preflight, and again before the first Codex dispatch and after a
-compaction or resume while `foreman-codex.sh mode` prints `on`. Codex is one
-more worker type: decisions, verification, state and the board stay with you.
-When Codex mode is `off`, nothing in this file applies.
+Read by the master before the first Codex dispatch, and after a compaction
+or resume while `foreman-codex.sh mode` prints `on`. Mode-on (preflight,
+consent, `models`) runs from `SKILL.md` *foreman-vision*, "Mode turns on",
+without this file. Codex is one more worker type: decisions, verification,
+state and the board stay with you. When Codex mode is `off`, nothing in this
+file applies.
 
 ```bash
 bash "${CLAUDE_SKILL_DIR}/bin/foreman-codex.sh" <command>
@@ -19,8 +20,8 @@ fails, Codex mode stays `off`: pass its message on once and continue on Claude.
 
 Optional `key=value` lines in `${CLAUDE_CONFIG_DIR:-~/.claude}/foreman/codex.conf`;
 a missing key takes the default. You read the four marked keys with
-`foreman-codex.sh conf | grep '^<key>='` (`conf` prints the effective
-values); the script reads the rest.
+`foreman-codex.sh conf <key>` (`conf` alone prints every effective value);
+the script reads the rest.
 
 | Key | Default | Meaning |
 |-----|---------|---------|
@@ -28,7 +29,7 @@ values); the script reads the rest.
 | `cooldown_minutes` | 30 | Wait after a limit error with no known reset time |
 | `cooldown_max_minutes` | 240 | Cap for the doubling after failed probes |
 | `max_codex_retries` * | 2 | Retry rounds after the first; 2 = 3 rounds in all |
-| `max_parallel_codex` | 2 | Codex tasks at once (`route` enforces it) |
+| `max_parallel_codex` | 3 | Codex tasks at once (`route` enforces it) |
 | `proactive_usage_check` | `false` | Read the quota at preflight and every 10 Codex tasks |
 | `usage_threshold_percent` | 15 | Below this remaining, no new Codex tasks |
 | `refresh_days` | 7 | Max age of `codex-models.yaml` |
@@ -39,43 +40,23 @@ values); the script reads the rest.
 
 ## Preflight and consent
 
-At mode-on (`on`, or `task` while the mode was `off`). If `show` already
-holds a preflight result from this session (a later one-shot), keep its mode
-and ask nothing.
-1. `codex_default=off` - stop here: no preflight, nothing said about Codex.
-2. Otherwise `preflight`. Line 1 `off not-installed`: no question and nothing
-   said about Codex. Any other `off <reason>`: no question; give its hint
-   as one line ("Codex is not signed in (`!codex login`); all tasks run on
-   Claude this session"). `plugin-missing` lists `/plugin marketplace add
-   openai/codex-plugin-cc`, `/plugin install codex@openai-codex`,
-   `/reload-plugins`, `/codex:setup`. Preflight never installs or logs in,
-   and never runs Codex.
-3. Line 1 `ok` and `codex_default=on` - `mode on`, no question.
-4. Line 1 `ok` and `ask` - one AskUserQuestion call carries both the
-   foreman-vision question (when *foreman-vision* asks one) and: "Codex is
-   available. Should I delegate suitable tasks to Codex agents in this
-   session?" - "Yes, delegate suitable tasks to Codex" / "No, Claude only".
-   Add `usage=` to the question text when printed. Yes - `mode on`. No - `mode
-   off`. No answer (unattended or headless run) - `off`. Never ask per task.
-   With `off`, `probe` never runs this session.
-5. After `mode on`, and only then, run `probe`: the write probe, a small
-   Codex task in `~/.claude/foreman/probe/`, runs once per Codex or plugin
-   version; otherwise its cached answer returns at once. Until it has run,
-   `route write` prints `claude write unknown`. `write=false` gives one line:
-   "Codex cannot write files with this plugin version; implementation tasks
-   stay on Claude." `write=unknown` (the probe timed out or the companion is
-   missing) counts as `false` for this session, with one line saying the
-   write probe did not finish; it is not cached. Then run `models`; pass each
-   warning on in one line. With `changed=true`, show the
-   mapping line and ask "Continue with this mapping" / "Change the mapping".
-   On change, ask which tier, then the model (options: `default` and the
-   `available_models` in `codex-models.yaml`) and effort, and run
-   `models --pin <tier> <model|default> <effort>`. With `changed=false`,
-   put the mapping into your confirm line; no question.
+Mode-on runs `conf codex_default` and `preflight` in its one Bash call and
+decides consent by `SKILL.md` *foreman-vision* (a headless run with no
+answer gets `mode off`). Preflight never installs or logs in, and never runs
+Codex; it prints a fix hint with every `off <reason>` (`plugin-missing`
+lists the `/plugin ...` and `/codex:setup` commands). With Codex mode `off`,
+`probe` never runs this session. Never ask about Codex per task.
 
-"Turn Codex off" mid-session: `mode off`, one line. "Turn Codex on": run
-step 2, and on `ok` `mode on` and step 5 (the request is the consent;
-`not-installed` gets its hint too). `foreman-state.sh off` runs `clear`.
+`models` printed `changed=true`: show the mapping line and ask "Continue
+with this mapping" / "Change the mapping". On change, ask which tier, then
+the model (options: `default` and the `available_models` in
+`codex-models.yaml`) and effort, and run `models --pin <tier> <model|default>
+<effort>`.
+
+"Turn Codex off" mid-session: `mode off`, one line. "Turn Codex on" (the
+request is the consent): `preflight`; an `off <reason>` gives its hint in
+one line (`not-installed` too); `ok` - `mode on`, then `models` as at
+mode-on. `foreman-state.sh off` runs `clear`.
 
 ## Routing
 
@@ -102,6 +83,17 @@ diagnose --key <key>` for a bug hunt, even when its cause is unclear):
 - `codex` - dispatch.
 - `probe` - printed only while no other Codex task runs; dispatch it as the
   probe, with no other Codex dispatch until it returns.
+- `claude write unknown` - no write probe yet this session: run `probe`,
+  then `route write` again. `route` prints it only while no other Codex
+  task runs and the breaker is `available`, after the parallel and quota
+  checks; otherwise it prints `claude write probe waits` (a Claude agent,
+  as below). The probe, a small Codex task in its own dir
+  under `~/.claude/foreman/probe/`, takes minutes once per Codex or plugin
+  version; otherwise its cached answer returns at once. `write=false` gives
+  one line: "Codex cannot write files with this plugin version;
+  implementation tasks stay on Claude." `write=unknown` (the probe timed out
+  or the companion is missing) counts as `false` for this session, with one
+  line saying the write probe did not finish; it is not cached.
 - `claude <reason>` - a Claude agent, its `description` ending `(codex:
   <reason>)`, and `task <key> executor=claude fallback_from=codex
   reason=<reason>`.

@@ -214,8 +214,8 @@ skill. Run each in a fresh session; FAIL conditions are the regressions to catch
     without the tier.
 44. **Codex off is unchanged.** With `mode off` (or `codex_default=off`) a
     multi-piece task runs exactly as in scenarios 11 and 25. With
-    `codex_default=off`, `conf` is the only `foreman-codex.sh` call: no
-    preflight, no `probe` and no hint line. No Codex row either way. FAIL: any other
+    `codex_default=off`, `conf codex_default` is the only `foreman-codex.sh`
+    call: no preflight, no `probe` and no hint line. No Codex row either way. FAIL: any other
     Codex step or text.
 45. **Limit error.** A fake Codex result with "You've reached your usage
     limit ... try again at <time>": `classify` gives `limit reset=<iso>`,
@@ -259,13 +259,18 @@ skill. Run each in a fresh session; FAIL conditions are the regressions to catch
     tier's mapping is off for the session, the breaker is unchanged. FAIL:
     `cooling_down`, or the piece moved to Claude without the default retry.
 54. **Write probe.** Only after consent (Yes, `codex_default=on`, or "turn
-    Codex on"), `probe` runs; before it, `route write` prints `claude write
-    unknown`. The probe writes its token: `write=true`, cached per
-    Codex/plugin version (no new probe on the next mode-on). A probe that
+    Codex on"), and not at mode-on: the first Codex write task's `route
+    write` prints `claude write unknown`, the master runs `probe`, then
+    `route write` again. While other Codex tasks run, `route write` prints
+    `claude write probe waits` and the piece goes to Claude, so the probe
+    never runs beside them. The probe writes its token in a fresh dir under
+    `~/.claude/foreman/probe/` (a leftover dir that cannot be removed does
+    not stop it): `write=true`, cached per Codex/plugin version (no new
+    probe in the next session). A probe that
     cannot write: `write=false`, one notice line, and `route write` prints
     `claude write disabled`. A probe that times out prints `write=unknown`:
-    same as `false` for this session, not cached. FAIL: a probe in the user's project, or
-    implementation sent to Codex with `write=false`.
+    same as `false` for this session, not cached. FAIL: a probe in the user's project, a
+    probe while another Codex task runs, or implementation sent to Codex with `write=false`.
 55. **Blocked on network or packages.** A task that needs `npm install`:
     Codex returns `STATUS: blocked`, `classify` gives `blocked` (not
     `sandbox`), and the master hands it to Claude with the reason (after
@@ -325,6 +330,14 @@ skill. Run each in a fresh session; FAIL conditions are the regressions to catch
     usage line; `stats` (and `stats --days 7`) prints routes per role,
     fallback reasons, results by class and quota spent. FAIL: the log is
     deleted, or the master writes log lines itself.
+65. **Fast mode-on.** Codex installed and signed in, `codex_default=ask`,
+    foreman-vision stopped: `/foreman on` runs the mode-on Bash call from
+    `SKILL.md` (state, vision `status`, `conf codex_default`, `preflight`)
+    as one call and reads no reference file; one AskUserQuestion carries
+    both questions; after both Yes, one call runs `mode on`, `models`,
+    vision `start` and `show`; then the confirm line. FAIL: a read of
+    `references/codex.md`, a `probe` run, or more than two Bash calls before
+    the confirm.
 
 ## Verified facts (Claude Code, Windows, 2026-09-11 to 2026-10-26; versions per bullet where known)
 
@@ -438,7 +451,7 @@ skill. Run each in a fresh session; FAIL conditions are the regressions to catch
 
 - Codex (codex-cli 0.171.0, plugin 1.0.6, 2026-11-29): not run on a real
   task yet: the superpowers-suppression line, `--resume` after another Codex
-  task (it resumes the repo's latest thread), and scenarios 39-64 as a whole.
+  task (it resumes the repo's latest thread), and scenarios 39-65 as a whole.
 
 - Workflow, CronCreate and RemoteTrigger denials were not exercised live (they
   would act if the guard failed); check.sh covers their matcher routing and

@@ -201,7 +201,7 @@ None of these plugins is required; foreman works without them. Ask the user abou
   claude plugin marketplace add JuliusBrussee/caveman && claude plugin install caveman@caveman
   ```
 
-- **codex** (optional): lets foreman hand suitable pieces to Codex (README *Codex*). It needs Node.js, the Codex CLI and a Codex sign-in. After the user says yes to Codex at mode-on, foreman runs one small real Codex task as a write probe (at most 150 seconds, on the user's Codex quota); it runs again only after a Codex or plugin update. Saying no never runs Codex or spends quota.
+- **codex** (optional): lets foreman hand suitable pieces to Codex (README *Codex*). It needs Node.js, the Codex CLI and a Codex sign-in. After the user says yes to Codex at mode-on, foreman runs one small real Codex task as a write probe before the first implementation piece it hands to Codex (at most 150 seconds, on the user's Codex quota); it runs again only after a Codex or plugin update. Saying no never runs Codex or spends quota.
 
   ```sh
   npm install -g @openai/codex
